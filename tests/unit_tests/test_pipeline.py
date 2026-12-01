@@ -6,6 +6,7 @@ import shutil
 import threading
 import time
 import unittest
+from unittest import mock
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -95,6 +96,11 @@ class Recorder:
 
 class TestPipelinedHydrusCalls(unittest.TestCase):
     def setUp(self):
+        # These check that a Hydrus error surfaces at once, as with the outage cutoff off (HVD_HYDRUS_MAX_FAILURES=0).
+        # The cutoff's retries are tested in test_hydrus_outage.py.
+        env = mock.patch.dict(os.environ, {"HVD_HYDRUS_MAX_FAILURES": "0"})
+        env.start()
+        self.addCleanup(env.stop)
         self.tmp = TemporaryDirectory()
         self.base = Path(self.tmp.name) / "base.sqlite"
         _build(self.base)

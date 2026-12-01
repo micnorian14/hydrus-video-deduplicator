@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import time
+import warnings
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -548,6 +549,114 @@ class FailedPerceptualHashException(Exception):
         self.other_exc = other_exc
 
 
+class HydrusStoppedRespondingError(Exception):
+    """Too many Hydrus connection failures in a row (see HydrusFailureCounter): the current phase stops cleanly."""
+
+    def __init__(self, failures: int):
+        super().__init__(f"Hydrus failed to respond {failures} times in a row.")
+        self.failures = failures
+        self.stats = None  # the hashing phase puts its PerceptualHashingStats here
+
+
+# Hydrus outage cutoff. After this many connection-level failures in a row (refused, timed out, reset), the hashing
+# or duplicate search phase stops instead of failing through every remaining file. Any success resets the count.
+# HVD_HYDRUS_MAX_FAILURES sets it; 0 turns the cutoff off (the old behaviour).
+DEFAULT_HYDRUS_MAX_FAILURES = 3
+# Wait before retrying a pair send after a connection failure (downloads already wait 3 s, see fetch_file_or_error).
+HYDRUS_SEND_RETRY_DELAY_S = 3.0
+
+
+def hydrus_max_failures() -> int:
+    value = os.environ.get("HVD_HYDRUS_MAX_FAILURES", "").strip()
+    if not value:
+        return DEFAULT_HYDRUS_MAX_FAILURES
+    try:
+        limit = int(value)
+        if limit < 0:
+            raise ValueError(value)
+        return limit
+    except ValueError:
+        warnings.warn(
+            f"Ignoring invalid HVD_HYDRUS_MAX_FAILURES={value!r}; using {DEFAULT_HYDRUS_MAX_FAILURES}.", stacklevel=2
+        )
+        return DEFAULT_HYDRUS_MAX_FAILURES
+
+
+def is_hydrus_connection_failure(exc: BaseException) -> bool:
+    """True if Hydrus could not be reached or stopped answering (not an error answer about one file)."""
+    if isinstance(exc, HydrusApiException) and exc.args and isinstance(exc.args[0], BaseException):
+        exc = exc.args[0]
+    if isinstance(exc, hydrus_api.APIError):
+        return False  # Hydrus answered (404, 500, locked, ...): it is up
+    return isinstance(
+        exc,
+        (
+            hydrus_api.ConnectionError,  # any requests error while sending the request (refused, timeout, ...)
+            requests.ConnectionError,
+            requests.Timeout,
+            requests.exceptions.ChunkedEncodingError,  # connection dropped mid-download
+            ConnectionError,  # builtin: reset, aborted, refused
+            TimeoutError,
+        ),
+    )
+
+
+class HydrusFailureCounter:
+    """Counts connection failures in a row; raises HydrusStoppedRespondingError at the limit (0 = never)."""
+
+    def __init__(self, limit: int | None = None):
+        self.limit = hydrus_max_failures() if limit is None else limit
+        self.count = 0
+
+    def success(self) -> None:
+        self.count = 0
+
+    def failure(self, exc: BaseException) -> None:
+        if not is_hydrus_connection_failure(exc):
+            self.count = 0  # Hydrus answered, so it is still up
+            return
+        self.count += 1
+        if self.limit and self.count >= self.limit:
+            raise HydrusStoppedRespondingError(self.count) from exc
+
+
+def hydrus_stopped_responding_message(phase: str) -> str:
+    return (
+        f"[red]WARNING: Hydrus stopped responding, so {phase} was stopped. Progress was saved. "
+        "Run this again once Hydrus is back."
+    )
+
+
+def send_with_outage_cutoff(send, stop: threading.Event | None = None):
+    """
+    Wrap a pair send: retry a connection failure after a short wait, and raise HydrusStoppedRespondingError after
+    HVD_HYDRUS_MAX_FAILURES failures in a row. A pair counts as sent only when a call succeeds, as before.
+    With the cutoff off (0), `send` is returned unchanged: the first error stops the search, as before.
+    """
+    counter = HydrusFailureCounter()
+    if not counter.limit:
+        return send
+
+    def call(*args, **kwargs):
+        while True:
+            try:
+                result = send(*args, **kwargs)
+            except Exception as exc:
+                counter.failure(exc)  # raises at the limit
+                if not is_hydrus_connection_failure(exc):
+                    raise
+                if stop is not None:
+                    if stop.wait(HYDRUS_SEND_RETRY_DELAY_S):
+                        raise
+                else:
+                    time.sleep(HYDRUS_SEND_RETRY_DELAY_S)
+            else:
+                counter.success()
+                return result
+
+    return call
+
+
 OUT_OF_MEMORY_MESSAGE = "Not enough memory to download or hash this video."
 
 
@@ -899,6 +1008,7 @@ class HydrusVideoDeduplicator:
         skip_hashing: bool,
     ) -> int:
         num_similar_pairs = 0
+        hydrus_down = False  # Hydrus stopped responding during hashing: don't try to send pairs to it this run
 
         if skip_hashing:
             print("[bright_blue]Skipping perceptual hashing")
@@ -918,6 +1028,10 @@ class HydrusVideoDeduplicator:
                     # Interrupted, but on purpose.
                     stats = exc.stats
                     print("[yellow]Perceptual hash processing was interrupted! Progress was saved.")
+                except HydrusStoppedRespondingError as exc:
+                    stats = exc.stats if exc.stats is not None else stats
+                    hydrus_down = True
+                    print(hydrus_stopped_responding_message("perceptual hashing"))
                 else:
                     hashing_finished = True
                     print_success(finished_hashing_message(stats.success_hash_count))
@@ -978,16 +1092,19 @@ class HydrusVideoDeduplicator:
             else:
                 print_success("Finished maintenance.")
 
-        print_user("\nTip: You can skip finding potential duplicates at any time by pressing CTRL+C.\n")
-        self.db.begin_transaction()
-        with self.db.conn:
-            search_finished = False
-            try:
-                num_similar_pairs = self.find_potential_duplicates()
-            except KeyboardInterrupt:
-                print("[yellow]Searching for duplicates was interrupted! Progress was saved.")
-            else:
-                search_finished = True
+        search_finished = False
+        if not (hydrus_down and not self.dry_run):
+            print_user("\nTip: You can skip finding potential duplicates at any time by pressing CTRL+C.\n")
+            self.db.begin_transaction()
+            with self.db.conn:
+                try:
+                    num_similar_pairs = self.find_potential_duplicates()
+                except KeyboardInterrupt:
+                    print("[yellow]Searching for duplicates was interrupted! Progress was saved.")
+                except HydrusStoppedRespondingError:
+                    print(hydrus_stopped_responding_message("searching for duplicates"))
+                else:
+                    search_finished = True
 
         # Statistics for user. Use unique pairs this run found and sent, not Hydrus's total:
         # that total can drop if pairs are resolved in Hydrus while this is running.
@@ -1024,6 +1141,7 @@ class HydrusVideoDeduplicator:
         and then add it to the database.
         """
         stats = PerceptualHashingStats()
+        self._hydrus_failures = HydrusFailureCounter()
         try:
             with ProgressBar(
                 smoothing=TQDM_SMOOTHING,
@@ -1091,6 +1209,9 @@ class HydrusVideoDeduplicator:
                     prefetcher.shutdown(wait=False, cancel_futures=True)
         except KeyboardInterrupt:
             raise CancelledPerceptualHashException(stats)
+        except HydrusStoppedRespondingError as exc:
+            exc.stats = stats
+            raise
         gc.collect()
         return stats
 
@@ -1126,6 +1247,15 @@ class HydrusVideoDeduplicator:
                     console_print(Text(str(result.exc)), highlight=False)
                 if self.page_logger:
                     self.page_logger.add_failed_video(result.file_hash)
+        counter = getattr(self, "_hydrus_failures", None)
+        if counter is not None:
+            if isinstance(result, FailedPerceptuallyHashedFile):
+                # Not saved and not on the failed page: retried next run. Raises at the limit.
+                counter.failure(result.exc)
+            else:
+                counter.success()
+        if isinstance(result, FailedPerceptuallyHashedFile):
+            return
         else:
             self.db.add_to_phashed_files_queue(result.file_hash, result.perceptual_hash)
             stats.success_hash_count += 1
@@ -1642,6 +1772,8 @@ class HydrusVideoDeduplicator:
 
         send = self.mark_videos_as_duplicates
         skipper = None
+        if not self.dry_run:
+            send = send_with_outage_cutoff(send)  # stop cleanly if Hydrus stops responding (HVD_HYDRUS_MAX_FAILURES)
         if self.dry_run:
             writer = self._ensure_dry_run_writer()
 
