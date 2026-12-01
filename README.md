@@ -6,13 +6,13 @@
 
 </div>
 
-This is a fork of [Hydrus Video Deduplicator](https://github.com/hydrusvideodeduplicator/hydrus-video-deduplicator). It does the same job and gives the same results, faster.
+This fork of [Hydrus Video Deduplicator](https://github.com/hydrusvideodeduplicator/hydrus-video-deduplicator) fixes some issues several users identified in the vp-search-tree code, implements some real substantial optimizations in every step of the tool and makes some nice QOL changes and additions. I intentionally kept it functionally similar to the upstream tool and it's even backwards compatible with it. What started with trying to fix my dedupe database turned into something much bigger. It gained traction with a handful of other users so I decided to share it and continue building beyond my original scope. If you like the tool please go star the original repo.
 
-- Every speed change gives identical hashes, search tree and potential duplicate pairs.
-- New features are off unless you turn them on. The exceptions: failed files go to a Hydrus page named `failed`, if you've made one, and the tool runs at below-normal priority with reduced CPU use so your PC stays usable (`--full-speed` turns that off).
-- The database format is unchanged, so a database used by this fork still works with the original program.
+- Every optimization gives identical hashes and search tree. Potential duplicate pairs include ones the original program missed; none are lost.
+- The tool now automatically checks for a variety of known issues in your database on launch. More on that below in [Startup checks](#startup-checks). Most optimizations are on by default and can be disabled. A few, like `--gpu-decode` (NVIDIA only for now), are opt-in. See [Speed optimizations](#speed-optimizations) below for more on optional speedups. Failed files go to a Hydrus page named `failed` by default now. You can rename it with the old flag still. The tool runs at below-normal priority by default so it doesn't instantly tank your system (`--full-speed` turns that off).
+- The way hashes are generated, the search tree is built, hashes are compared, and the database is built are all unchanged. None of the optimizations implemented changed the results. Some bugs present in upstream that this fork fixes have actually improved results.
 
-It also adds `--relink-search-tree` to repair a damaged search tree, as reported in [issue #80](https://github.com/hydrusvideodeduplicator/hydrus-video-deduplicator/issues/80), and `--prune-orphans` to remove videos whose perceptual hash is missing, and `--dry-run` to see the pairs without sending anything to Hydrus.
+I've added repair flags like `--relink-search-tree` to repair a damaged search tree, as reported in my [issue #80](https://github.com/hydrusvideodeduplicator/hydrus-video-deduplicator/issues/80). There are other database repair flags. See [Usage](./docs/usage.md) or the [New flags](#new-flags) section below. Some flags for optional speedups are available. See the [Speed optimizations](#speed-optimizations) section below for more on those. Lastly a few QOL additions like a `--backup` flag, as well as a handy `--dry-run` flag that lets you run the tool safely without sending anything to Hydrus. See more on those in the [New flags](#new-flags) section below.
 
 This fork was vibe-coded with AI assistance and tested on a Hydrus library of about 3.5M files, with about 410k
 videos perceptually hashed.
@@ -93,14 +93,15 @@ Hydrus must be running, with the Client API enabled. Check the API URL and port.
 ## Built for backwards compatibility
 
 Every change in this fork, including the new flags, is backwards compatible with the original program. Your
-database, including its search tree, is generated and saved exactly as before. This fork only aims to add optimizations, speed improvements
+database format, hashes, and search tree are generated and saved exactly as before, so a database used by this
+fork still works with the original program. The search now also finds true pairs that the original program's
+tree walk missed. This fork only aims to add optimizations, speed improvements
 and a few quality-of-life features. Some more aggressive optimizations were possible, but they were deliberately left
 out because they risked compatibility with existing databases.
 
 ## Install this fork
 
-The Windows exe on the original releases page and `pip install hydrusvideodeduplicator` both install the original
-program, without these changes. To use this fork, follow [Quick start](#quick-start).
+To use this fork, follow [Quick start](#quick-start).
 
 ## What's new in this fork
 
@@ -114,7 +115,7 @@ building the search tree saves only fully added videos. Videos with no usable fr
 now hash about one frame per second instead of failing or hashing every frame; `--rehash-overhashed` fixes ones already
 hashed that way. Error and
 "broken branch" messages no longer break the progress bar. Full-width lines keep their line break in the Windows
-console.
+console. Search now finds every true pair; the original program's VP-tree pruning missed some borderline pairs because the vPDQ score isn't symmetric. The "new pairs" count is the pairs this run actually sent, not a difference of Hydrus totals. If Hydrus stops responding, hashing or pair sending stops cleanly and progress is saved (`HVD_HYDRUS_MAX_FAILURES`).
 
 **Console output.** Colored `Tip:`, `WARNING:` and `ERROR` labels with plain text after them, progress bars capped
 at 110 columns with colored stats and a steadier speed/ETA, one green completion line per stage with correct
@@ -126,7 +127,7 @@ A full run in the Windows console:
 
 <div align="center">
 
-![a full run of this fork in the Windows console](./docs/img/preview_run.png)
+![a full run of this fork in the Windows console](./docs/img/preview_run_v9.png)
 
 </div>
 
@@ -146,7 +147,7 @@ Hydrus is, so your numbers will vary.
 | Finding potential duplicates, tool's own search (3,000-file test copy) | 36 min 9 s | 3 min 41 s, about 10× faster |
 | Finding potential duplicates, live run (same query) | 7.66 s per file | 3.82 files per second |
 
-These hashing numbers come from mixed real files on a Ryzen 5600X and an NVIDIA RTX 5070 Ti. The gains add up at scale: on a large library, 1.8× faster turns an 80-hour hashing job into about 44 hours. On a slower CPU limited to 4 threads, the gain was about 3×.
+These hashing numbers come from mixed real files on a Ryzen 5600X and an NVIDIA RTX 5070 Ti. On a large library, 1.8× faster turns an 80-hour hashing job into about 44 hours. On a slower CPU limited to 4 threads, the gain was about 3×.
 
 `--gpu-decode auto` puts your NVIDIA GPU and CPU to work at the same time. Slower CPUs gain even more, and even an older Pascal series card can take some load off your processor. A built-in profiler learns which formats your GPU decodes faster and leaves the rest on the CPU, so it doesn't waste time on slow or unsupported codecs. Any video the GPU can't decode falls back to the CPU automatically. `--gpu-decode all` is the earlier mode that tries to send every video to the GPU instead of splitting the work. It's usually slower than `auto`, but I've left it in for anyone who wants to keep load off their CPU, has a weak processor, or wants consistent runs for troubleshooting and benchmarking.
 
@@ -157,11 +158,15 @@ or in a Linux/macOS shell run `HVD_PIPELINE=0 python -m hydrusvideodeduplicator 
 
 | Switch | Default | What it does | What `0` restores |
 |---|---|---|---|
-| `HVD_FAST_SEARCH` | `1` (on) | Exact in-memory distance index for "Finding potential duplicates". Falls back automatically if it can't be used, and prints a warning unless you set this to `0`. | Original distance calculation (also turns off `HVD_SCAN_SEARCH`). |
+| `HVD_FAST_SEARCH` | `1` (on) | Exact in-memory index for "Finding potential duplicates": every video that shares at least one matching frame with the query, scored in both directions. Falls back automatically if it can't be used, and prints a warning unless you set this to `0`. | Tree walk instead of the index. The walk still scores both ways and no longer prunes, so nothing is missed. |
 | `HVD_FAST_SEARCH_MAX_GIB` | 2.5 GB | Maximum RAM for that index. If the index would need more, the tool falls back to the original (slower) search and prints a warning. Example: `HVD_FAST_SEARCH_MAX_GIB=4`. | — |
-| `HVD_SCAN_SEARCH` | `1` (on) | Skips the part of the search tree walk that is the same for every file. | Original tree walk. |
 | `HVD_PIPELINE` | `1` (on) | Searches the next files while Hydrus handles the current file's pairs (same calls, same order). | Original one-file-at-a-time loop. |
 | `HVD_FAST_INSERT` | `1` (on) | Faster "Building search tree", identical tree. | Original tree inserts. |
+| `HVD_HYDRUS_MAX_FAILURES` | `3` | After this many connection-level failures in a row (refused connections, timeouts, resets, or dropped downloads), hashing or pair sending stops cleanly, progress is saved, and files are not marked failed. Any success resets the count. | `0` turns the cutoff off. |
+
+The cutoff prints `WARNING: Hydrus stopped responding, so perceptual hashing was stopped. Progress was saved. Run this again once Hydrus is back.` During the search phase, it says `searching for duplicates` instead of `perceptual hashing`.
+
+**Optional speedups.** [`--gpu-decode auto`](#gpu-decoding---gpu-decode-auto-or---gpu-decode-all), [`--skip-repeat-pairs`](#--skip-repeat-pairs) (roughly halves Hydrus calls in the search, same results), and occasionally running [`--prune-deleted-files`](#--prune-deleted-files) (deleted videos stop being matched, so there are fewer wasted Hydrus calls).
 
 ### Speed tips for the "Finding potential duplicates" phase
 
@@ -210,7 +215,7 @@ Your database is backed up automatically.
 The next duplicate search will start over.
 ```
 
-The search tree check looks for the kind of damage from [issue #80](https://github.com/hydrusvideodeduplicator/hydrus-video-deduplicator/issues/80). It does not flag a half-built tree, files still waiting to be hashed, or the tree shape left by `--relink-search-tree`.
+The search tree check looks for the kind of damage from [issue #80](https://github.com/hydrusvideodeduplicator/hydrus-video-deduplicator/issues/80). It doesn't flag a half-built tree, files still waiting to be hashed, or the tree shape left by `--relink-search-tree`.
 
 If you stopped a run before "Building search tree" finished, the next run also prints a line like this:
 
@@ -222,13 +227,13 @@ This is normal. Those videos are already hashed and saved, and the next run adds
 
 ## New flags
 
-The flags below are off by default. Failed files now automatically go to a Hydrus page named `failed` if that page exists. The legacy `--failed-page-name` flag is still there if you want a custom page name. Add the flags you want to the command you already use, for example
+The flags below are off by default. Failed files automatically go to a Hydrus page named `failed` if that page exists. The legacy `--failed-page-name` flag is still there if you want a custom page name. Add the flags you want to the command you already use, for example
 `python -m hydrusvideodeduplicator --api-key="YOUR_API_KEY" --skip-repeat-pairs --prune-deleted-files`.
 More on running the program is in [Usage](./docs/usage.md).
 
 | Flag | Use it when |
 |---|---|
-| [`--backup`](#--backup) | You want a copy of the dedupe database before each run changes it. |
+| [`--backup`](#--backup) | Runs the backup routine as described below. |
 | [`--gpu-decode auto`](#gpu-decoding---gpu-decode-auto-or---gpu-decode-all) | You have an NVIDIA GPU. Recommended: hashing uses the GPU and the CPU together. `--gpu-decode all` tries to force all files to decode on the GPU. |
 | [`--reset-gpu-profile`](#gpu-decoding---gpu-decode-auto-or---gpu-decode-all) | Once, to make `--gpu-decode auto` relearn your CPU and GPU speeds. |
 | [`--full-speed`](#--full-speed) | You want the tool to use all CPU cores at full priority, even while you use your PC. |
@@ -286,7 +291,7 @@ so duplicate detection isn't affected.
 - Needs an NVIDIA GPU and driver, and a PyAV build with CUDA decoding. The PyAV wheel that `pip install -e .` installs
   on Windows includes it (tested with PyAV 19.0.2). With the flag on, the program prints at startup whether it
   found a CUDA device.
-- AMD and Intel GPUs are not used; leave the flag off on those systems.
+- AMD and Intel GPU decoding could be added, but it's beyond the hardware I have. If enough people ask, I'll put my RX 6700 XT back in and look into it. Until then, users who want it on another vendor will need to add it themselves. Leave the flag off on those systems.
 - Only the hashing step uses it. It doesn't speed up "Finding potential duplicates".
 - It helps most with HEVC or 4K videos, or on a slower CPU. If your library is mostly H.264 at 1080p or below and your CPU is fast, you may not see a difference.
 - You can also set the environment variable `GPU_DECODE=auto` or `GPU_DECODE=all`. The GUI ignores command line
@@ -304,7 +309,8 @@ so duplicate detection isn't affected.
 
 ### `--full-speed`
 
-By default the tool goes easy on your PC so it stays usable:
+By default the tool doesn't use every core at normal priority, because that would lag your system. `--full-speed` and `--job-count` let the tool use more of your CPU. For shorter passive runs, leave those flags alone. They're really meant for leaving your system overnight to crunch a new database or a massive import that takes hours or days.
+
 
 - Decoding and hashing use half your CPU threads (6 on a 12-thread CPU, at least 1).
 - It runs at below-normal priority, so other apps get the CPU first. On Windows, its memory also gets low priority, so
@@ -449,7 +455,7 @@ Failed files are sent to a Hydrus page named `failed` by default. Create a page 
 
 ## Thanks
 
-Thanks to **Rakaan** for finding and reporting bugs, testing this fork on his own large library, pushing for features like `--dry-run`, and providing detailed code reviews and optimization feedback. He spotted the over-hashing bug fixed by `--rehash-overhashed`, his first `--dry-run` test led to a faster pairs file, and his reviews directly drove lower peak RAM when building the search index as well as fixes to dry-run score reporting, mid-download error handling, Python 3.10/3.11 GUI compatibility, GPU fallback warnings, and CI test coverage.
+Thanks to **Rakaan** for finding and reporting bugs, testing this fork on his own large library, pushing for features like `--dry-run`, and providing detailed code reviews and optimization feedback. He spotted the over-hashing bug fixed by `--rehash-overhashed`, his first `--dry-run` test led to a faster pairs file, and his reviews directly drove lower peak RAM when building the search index as well as fixes to dry-run score reporting, mid-download error handling, Python 3.10/3.11 GUI compatibility, GPU fallback warnings, and CI test coverage. The brute-force completeness test and the Hydrus outage cutoff were both inspired by his fork.
 
 The original upstream README is collapsed below.
 
