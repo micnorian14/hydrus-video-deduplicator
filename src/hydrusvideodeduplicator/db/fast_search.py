@@ -171,8 +171,11 @@ def fast_search_enabled() -> bool:
     return np is not None and hasattr(np, "bitwise_count")
 
 
-def _reachable_phash_ids(db: DedupeDB.DedupeDb) -> set[int]:
-    """phash_ids reachable from the tree root by following inner_id/outer_id, i.e. every node a search can visit."""
+def _reachable_phash_ids(db: DedupeDB.DedupeDb, damage: list | None = None) -> set[int]:
+    """
+    phash_ids reachable from the tree root by following inner_id/outer_id, i.e. every node a search can visit.
+    If `damage` is given, True is appended to it when a node is reached twice (a loop or shared child).
+    """
     children = {
         phash_id: (inner_id, outer_id)
         for (phash_id, inner_id, outer_id) in db.execute("SELECT phash_id, inner_id, outer_id FROM shape_vptree;")
@@ -185,7 +188,11 @@ def _reachable_phash_ids(db: DedupeDB.DedupeDb) -> set[int]:
     stack = [root[0]]
     while stack:  # terminates: every id is expanded at most once (the 'seen' check guards against cycles)
         node = stack.pop()
-        if node in seen or node not in children:
+        if node in seen:
+            if damage is not None and not damage:
+                damage.append(True)
+            continue
+        if node not in children:
             continue
         seen.add(node)
         inner_id, outer_id = children[node]
@@ -246,6 +253,11 @@ class SearchDistanceIndex:
         self._num_frames = total_frames
         self._num_nodes = len(phash_ids)
         self.position_of = {int(pid): i for i, pid in enumerate(phash_ids)}
+        self._phash_ids = np.asarray(phash_ids, dtype=np.int64)  # index position -> phash_id
+        self._frames_per_node = None  # built on first use by both_sparse_distances_for()
+        # Reachable tree nodes the index can't hold (e.g. an empty hash). Set by build(); the search scores them itself.
+        self.unindexed_phash_ids: list[int] = []
+        self.tree_damaged = False  # set by build(): the tree links back into itself (the search reports it)
         self._build_lookup_tables()
 
     def _build_lookup_tables(self) -> None:
@@ -291,7 +303,8 @@ class SearchDistanceIndex:
             return None
         try:
             start = time.perf_counter()
-            reachable = _reachable_phash_ids(db)
+            damage: list = []
+            reachable = _reachable_phash_ids(db, damage)
             if not reachable:
                 return None
             # Pass 1: measure usable reachable hashes without loading any blob data into Python.
@@ -339,6 +352,8 @@ class SearchDistanceIndex:
             if cursor != total_frames or node_idx != len(phash_ids):
                 raise ValueError("shape_perceptual_hashes changed during fast search index construction")
             index._finish(phash_ids, total_frames)
+            index.unindexed_phash_ids = sorted(pid for pid in reachable if pid not in index.position_of)
+            index.tree_damaged = bool(damage)
             log.info(
                 f"Fast search index: {index.num_nodes} nodes, {index.num_frames} frames, "
                 f"{index.nbytes() / 1e6:.0f} MB, built in {time.perf_counter() - start:.1f}s"
@@ -383,7 +398,39 @@ class SearchDistanceIndex:
             log.warning(f"Fast search index failed for one query, using the original code for it: {exc!r}")
             return None
 
-    def _sparse_distances(self, query: bytes):
+    def phash_ids_at(self, positions):
+        """phash_ids of the given index positions (numpy array)."""
+        return self._phash_ids[positions]
+
+    def both_sparse_distances_for(self, query: bytes):
+        """
+        Like sparse_distances_for(), plus the distance the other way round: (positions, forward, reverse), where
+        forward[i] == vptree.calculate_distance(query, node) and reverse[i] == calculate_distance(node, query).
+        The vPDQ score is not symmetric (a short clip of a long video scores ~100% one way only). A node with no
+        frame matching the query is at MAX_DISTANCE both ways, so the same positions cover both directions.
+        Returns None for a query it does not handle (caller falls back).
+        """
+        if not isinstance(query, (bytes, bytearray)) or len(query) == 0 or len(query) % FRAME_BYTES:
+            return None
+        try:
+            matched_frames: list = []
+            positions, forward = self._sparse_distances(query, matched_frames)
+            if len(positions) == 0:
+                return positions, forward, forward.copy()
+            frames = np.unique(np.concatenate(matched_frames))  # node frames that match some query frame
+            del matched_frames
+            owners, counts = np.unique(self._frame_owner[frames], return_counts=True)
+            if len(owners) != len(positions) or not np.array_equal(owners, positions):
+                raise ValueError("forward and reverse matches disagree")
+            if self._frames_per_node is None:
+                self._frames_per_node = np.bincount(self._frame_owner, minlength=self._num_nodes).astype(np.int64)
+            similarity = (counts.astype(np.int64) * 100) // self._frames_per_node[positions]
+            return positions, forward, (100 - similarity) + 1
+        except Exception as exc:  # e.g. MemoryError on a huge query: use the original code for this query
+            log.warning(f"Fast search index failed for one query, using the original code for it: {exc!r}")
+            return None
+
+    def _sparse_distances(self, query: bytes, matched_frames: list | None = None):
         q = np.frombuffer(query, dtype=np.uint64).reshape(-1, 4)
         num_query_frames = q.shape[0]
         variants = self._flips.shape[0]
@@ -416,6 +463,8 @@ class SearchDistanceIndex:
                     matched = self._matching_frames(candidates, query_words)
                     if len(matched) == 0:
                         continue
+                    if matched_frames is not None:
+                        _keep_matched_frames(matched_frames, matched)
                     # each query frame counts at most once per node, like the C code
                     owners = np.unique(self._frame_owner[matched])
                 else:
@@ -427,6 +476,8 @@ class SearchDistanceIndex:
                         for piece_start in range(a, a + n, _CANDIDATE_CHUNK):
                             piece = self._perm[j, piece_start : min(piece_start + _CANDIDATE_CHUNK, a + n)]
                             matched = self._matching_frames(piece, query_words)
+                            if len(matched) and matched_frames is not None:
+                                _keep_matched_frames(matched_frames, matched)
                             if len(matched):
                                 pieces.append(np.unique(self._frame_owner[matched]))
                     if not pieces:
@@ -468,6 +519,13 @@ class SearchDistanceIndex:
                 candidates = candidates[keep]
                 distance = distance[keep]
         return candidates
+
+
+def _keep_matched_frames(matched_frames: list, matched) -> None:
+    """Collect matched node frames for the reverse score; fold repeats so memory stays bounded by the index."""
+    matched_frames.append(matched)
+    if len(matched_frames) > 1 and sum(len(m) for m in matched_frames) > _MAX_PENDING_HITS:
+        matched_frames[:] = [np.unique(np.concatenate(matched_frames))]
 
 
 def _merge_hit_counts(merged, hit_chunks):

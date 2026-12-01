@@ -45,6 +45,23 @@ def calculate_distance(phash_a: bytes, phash_b: bytes) -> int:
 # Largest value calculate_distance() can return (similarity 0 -> distance 101).
 MAX_DISTANCE = fix_vpdq_similarity(0.0)
 
+# Extra room added to the tree walk's pruning tests. The vPDQ score is the share of one video's frames found in the
+# other, so it is not symmetric and breaks the triangle inequality: a short clip can be a full match for two videos
+# that share nothing else. Measured on 2,500 real queries (40,000-video sample of a 408k library) the margin needed
+# to never prune a true match was up to 99 of a possible 100, so no margin short of "never prune" is safe. With
+# this value the walk visits every reachable node and scores each one, which is exact. The fast search index (the
+# default) doesn't walk the tree at all: see _search_one_exact.
+PRUNE_MARGIN = MAX_DISTANCE
+
+
+def match_distance(query_phash: bytes, node_phash: bytes, forward: int | None = None) -> int:
+    """The better of the two directions, so a pair matches whichever video is searched (clip vs full video)."""
+    if forward is None:
+        forward = calculate_distance(query_phash, node_phash)
+    if forward >= MAX_DISTANCE:
+        return forward  # no frame in common, so the other direction is MAX_DISTANCE too
+    return min(forward, calculate_distance(node_phash, query_phash))
+
 
 class DamagedSearchTreeError(RuntimeError):
     """The search tree links back into itself (a loop in a damaged database), so a walk of it would never end."""
@@ -775,6 +792,39 @@ class VpTreeManager:
         cached = (segments, entry, segment_of_position, place_of_position)
         self._search_scan_segments_cache[key] = cached
         return cached
+
+    def _search_one_exact(self, search_perceptual_hash, search_radius, found: dict) -> int | None:
+        """
+        Exact search of one query with the fast index: the nodes sharing at least one matching frame with the query
+        are the only ones that can score below MAX_DISTANCE in either direction, and the index finds all of them
+        (pigeonhole on 16-bit blocks, see fast_search.py). Each is scored both ways (match_distance) and kept if
+        within search_radius. Reachable nodes the index doesn't hold are scored directly. Records into `found`
+        (phash_id -> smallest distance) and returns how many nodes were scored, or None to use the tree walk.
+        """
+        index = self._search_distance_index
+        if index.tree_damaged:  # the tree walk would report this too; ask for the repair the same way
+            raise DamagedSearchTreeError("a node is linked from more than one place")
+        result = index.both_sparse_distances_for(search_perceptual_hash)
+        if result is None:
+            return None
+        positions, forward, reverse = result
+        best = np.minimum(forward, reverse)
+        keep = np.flatnonzero(best <= search_radius)
+        hits = list(zip(index.phash_ids_at(positions[keep]).tolist(), best[keep].tolist()))
+        for phash_id in index.unindexed_phash_ids:
+            node_perceptual_hash = self._search_scan_phashes.get(phash_id)
+            if node_perceptual_hash is None:
+                node_perceptual_hash = self.db.get_phash(phash_id)
+                self._search_scan_phashes[phash_id] = node_perceptual_hash
+            if node_perceptual_hash is None:
+                continue
+            distance = match_distance(search_perceptual_hash, node_perceptual_hash)
+            if distance <= search_radius:
+                hits.append((phash_id, distance))
+        for phash_id, distance in hits:
+            current = found.get(phash_id)
+            found[phash_id] = distance if current is None else min(distance, current)
+        return len(positions) + len(index.unindexed_phash_ids)
 
     def _search_one_scan(self, search_perceptual_hash, search_radius, similar_perceptual_hash_ids_to_distances):
         """
@@ -1682,14 +1732,15 @@ class VpTreeManager:
             total_nodes_searched = 0
 
             for search_perceptual_hash in search_perceptual_hashes:
-                # Fastest path: sparse distances + fast walk, same visits and results (see _search_one_scan).
-                if self._search_scan_nodes is not None and search_radius < MAX_DISTANCE:
-                    counts = self._search_one_scan(
+                # Fastest path, and exact: every node that shares a matching frame with the query, scored both
+                # ways, straight from the fast index. No tree pruning, so nothing is missed (see PRUNE_MARGIN).
+                if self._search_distance_index is not None and search_radius < MAX_DISTANCE:
+                    visited = self._search_one_exact(
                         search_perceptual_hash, search_radius, similar_perceptual_hash_ids_to_distances
                     )
-                    if counts is not None:
-                        num_cycles += counts[0]
-                        total_nodes_searched += counts[1]
+                    if visited is not None:
+                        num_cycles += 1
+                        total_nodes_searched += visited
                         continue
                 # Fast path: precompute this query's distance to every indexed node in one go (exact same values
                 # as calculate_distance). The tree walk below is unchanged; it just looks the value up.
@@ -1699,9 +1750,7 @@ class VpTreeManager:
                 next_potentials = [self._root_node_perceptual_hash_id]
                 if self._search_distance_index is not None:
                     fast_positions = self._search_distance_index.position_of
-                    prefix = None
-                    if self._search_scan_nodes is not None:
-                        prefix = self._search_scan_prefix(search_radius)
+                    prefix = None  # the prefix scan assumes pruning; the walk below no longer prunes
                     if prefix is None:
                         fast_distances = self._search_distance_index.distances_for(search_perceptual_hash)
                     else:
@@ -1770,19 +1819,20 @@ class VpTreeManager:
                                 node_hamming_distance = int(fast_distances[fast_position])
                         if node_hamming_distance is None:  # original path (also the fallback)
                             node_hamming_distance = calculate_distance(search_perceptual_hash, node_perceptual_hash)
+                        node_match_distance = match_distance(
+                            search_perceptual_hash, node_perceptual_hash, node_hamming_distance
+                        )
 
-                        if node_hamming_distance <= search_radius:
+                        if node_match_distance <= search_radius:
                             if node_perceptual_hash_id in similar_perceptual_hash_ids_to_distances:
                                 current_distance = similar_perceptual_hash_ids_to_distances[node_perceptual_hash_id]
 
                                 similar_perceptual_hash_ids_to_distances[node_perceptual_hash_id] = min(
-                                    node_hamming_distance, current_distance
+                                    node_match_distance, current_distance
                                 )
 
                             else:
-                                similar_perceptual_hash_ids_to_distances[node_perceptual_hash_id] = (
-                                    node_hamming_distance
-                                )
+                                similar_perceptual_hash_ids_to_distances[node_perceptual_hash_id] = node_match_distance
 
                         # now how about its children--where should we search next?
 
@@ -1796,14 +1846,14 @@ class VpTreeManager:
                             # (---(-N-S--)-)         intersects with inner only - distance between N and S + radius_S does not exceed radius_N  # noqa: E501
 
                             if inner_perceptual_hash_id is not None:
-                                spheres_disjoint = node_hamming_distance > (node_radius + search_radius)
+                                spheres_disjoint = node_hamming_distance > (node_radius + search_radius + PRUNE_MARGIN)
 
                                 if not spheres_disjoint:  # i.e. they intersect at some point
                                     next_potentials.append(inner_perceptual_hash_id)
 
                             if outer_perceptual_hash_id is not None:
                                 search_sphere_subset_of_node_sphere = (
-                                    node_hamming_distance + search_radius
+                                    node_hamming_distance + search_radius + PRUNE_MARGIN
                                 ) <= node_radius
 
                                 if (
