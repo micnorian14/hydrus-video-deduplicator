@@ -306,10 +306,12 @@ so duplicate detection isn't affected.
   codec, resolution, bit depth and color format) on both the GPU and the CPU, it sends that kind to whichever was
   faster. This keeps formats your GPU can't decode, such as 10-bit H.264 on an RTX 30 card, from slowing down the
   ones it can. Until then it uses the rules above. It saves what it learned in `gpu_profile.json` next to the dedupe
-  database, so the next run picks up where this one left off. If your CPU, GPU or NVIDIA driver changes, or an update
-  changes the profile format, it starts learning again. If the file can't be read, it uses the rules above and starts
-  learning again.
-- To make it start over, add `--reset-gpu-profile` to one run. In the GUI, delete `gpu_profile.json` instead.
+  database, so the next run picks up where this one left off. It keeps a separate profile in that file for each CPU
+  thread count, so switching between normal speed and `--full-speed` or `--job-count` does not start over. If your
+  CPU, GPU or NVIDIA driver changes, or an update changes the profile format, it starts learning again. If the file
+  can't be read, it uses the rules above and starts learning again.
+- To make it start over for every thread count, add `--reset-gpu-profile` to one run. In the GUI, delete
+  `gpu_profile.json` instead.
 
 ### `--full-speed`
 

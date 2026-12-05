@@ -9,6 +9,8 @@ match, so the profile only changes speed.
 Each hashed video is timed on the worker that hashed it and grouped by codec, resolution and pixel format (bit depth
 and chroma, a "kind"). Time is measured per second of video, so short and long videos of the same kind compare fairly.
 A kind's speed on a device is only used after MIN_SAMPLES videos were timed there; until then the fixed rules decide.
+The file keeps a separate set of speeds for each CPU thread count, so switching between normal speed and --full-speed
+does not start over.
 """
 
 from __future__ import annotations
@@ -21,13 +23,16 @@ import statistics
 import subprocess
 import sys
 import threading
+import time
 from collections import deque
 from pathlib import Path
 
 from .hashing import format_group, prefers_gpu_decode
 
 PROFILE_FILE_NAME = "gpu_profile.json"
-PROFILE_VERSION = 2
+PROFILE_VERSION = 3
+# Keep at most this many thread-count sections (the current one, then the most recently used).
+MAX_THREAD_PROFILES = 4
 # A device's speed for a kind of video is only used after this many videos of that kind were timed on it.
 MIN_SAMPLES = 5
 # Retuning: the median of the last RECENT_SAMPLES timings (once there are at least MIN_RECENT) moves the estimate
@@ -63,8 +68,10 @@ NEW = "new"
 RESET = "reset"
 CORRUPT = "corrupt"
 HARDWARE_CHANGED = "hardware_changed"
-# An older gpu_profile.json (before pixel-format grouping). The saved speeds are discarded and auto mode relearns.
+# An older gpu_profile.json that can't be migrated. The saved speeds are discarded and auto mode relearns.
 STALE = "stale"
+# The file is fine, but this CPU thread count has no learned speeds yet (e.g. after switching to --full-speed).
+NEW_THREADS = "new_threads"
 
 CPU = "cpu"
 GPU = "gpu"
@@ -132,8 +139,8 @@ def _gpu_name_and_driver(device: str | None) -> tuple[str, str]:
     return "", ""
 
 
-def hardware_fingerprint(hash_threads: int) -> dict:
-    """What the speeds in a profile depend on. If any of it changes, the profile starts over."""
+def hardware_fingerprint() -> dict:
+    """What the speeds in a profile depend on. If any of it changes, every thread-count section starts over."""
     from .vpdqpy.vpdqpy import cuda_device
 
     try:
@@ -151,8 +158,32 @@ def hardware_fingerprint(hash_threads: int) -> dict:
         "driver": driver,
         "gpu_device": device or "",
         "pyav": pyav,
-        "hash_threads": int(hash_threads),
     }
+
+
+def _hardware_only(fingerprint: dict) -> dict:
+    """The hardware part of a fingerprint, ignoring a v2 hash_threads field."""
+    return {key: value for key, value in fingerprint.items() if key != "hash_threads"}
+
+
+def _fingerprint_matches(saved, current: dict) -> bool:
+    return isinstance(saved, dict) and _hardware_only(saved) == _hardware_only(current)
+
+
+def _normalize_threads(hash_threads) -> int:
+    try:
+        threads = int(hash_threads)
+    except (TypeError, ValueError):
+        return 1
+    return threads if threads >= 1 else 1
+
+
+def _thread_key(hash_threads) -> str:
+    return str(_normalize_threads(hash_threads))
+
+
+def _is_thread_key(key) -> bool:
+    return isinstance(key, str) and key.isdigit() and not key.startswith("0") and int(key) >= 1
 
 
 def remove_profile(path: Path | str | None) -> bool:
@@ -201,16 +232,13 @@ def _valid_number(value, positive_int: bool = False) -> bool:
     return isinstance(value, (int, float)) and math.isfinite(value) and value > 0
 
 
-def _parse_buckets(data) -> dict[str, dict[str, DeviceStats]]:
-    """The speeds in a loaded profile. Raises ValueError if the file isn't a valid profile."""
-    if not isinstance(data, dict) or data.get("version") != PROFILE_VERSION:
-        raise ValueError(f"not a version {PROFILE_VERSION} profile")
-    buckets = data.get("buckets")
-    if not isinstance(data.get("fingerprint"), dict) or not isinstance(buckets, dict):
-        raise ValueError("missing fingerprint or buckets")
+def _parse_bucket_map(buckets) -> dict[str, dict[str, DeviceStats]]:
+    """The speeds in one thread-count section. Raises ValueError if the mapping isn't valid."""
+    if not isinstance(buckets, dict):
+        raise ValueError("missing buckets")
     out: dict[str, dict[str, DeviceStats]] = {}
     for key, devices in buckets.items():
-        if not isinstance(devices, dict):
+        if not isinstance(key, str) or not isinstance(devices, dict):
             raise ValueError(f"bad entry {key!r}")
         entry = {}
         for device in (CPU, GPU):
@@ -228,12 +256,117 @@ def _parse_buckets(data) -> dict[str, dict[str, DeviceStats]]:
     return out
 
 
+def _dump_bucket_map(stats: dict[str, dict[str, DeviceStats]]) -> dict:
+    buckets = {}
+    for key in sorted(stats):
+        entry = {
+            device: {"seconds_per_video_second": round(device_stats.estimate, 6), "samples": device_stats.samples}
+            for device, device_stats in sorted(stats[key].items())
+            if device_stats.ready()
+        }
+        if entry:
+            buckets[key] = entry
+    return buckets
+
+
+def _parse_used(value) -> dict[str, float]:
+    if not isinstance(value, dict):
+        return {}
+    used: dict[str, float] = {}
+    for key, stamp in value.items():
+        if (
+            _is_thread_key(key)
+            and isinstance(stamp, (int, float))
+            and not isinstance(stamp, bool)
+            and math.isfinite(stamp)
+        ):
+            used[key] = float(stamp)
+    return used
+
+
+def _v2_thread_key(data: dict) -> str | None:
+    fingerprint = data.get("fingerprint")
+    if not isinstance(fingerprint, dict):
+        return None
+    threads = fingerprint.get("hash_threads")
+    if isinstance(threads, bool) or not isinstance(threads, int):
+        return None
+    if threads < 1:
+        # v2 saved the raw --job-count (0 = all threads, -n = all but n).
+        from .config import resolve_job_count
+
+        threads = resolve_job_count(threads)
+    return str(threads)
+
+
+def _parse_v2_section(data: dict, fingerprint: dict) -> dict[str, dict] | None:
+    """One v3 section from a v2 file, or None if it can't be migrated."""
+    if not _fingerprint_matches(data.get("fingerprint"), fingerprint):
+        return None
+    key = _v2_thread_key(data)
+    if key is None:
+        return None
+    try:
+        buckets = _dump_bucket_map(_parse_bucket_map(data.get("buckets")))
+    except ValueError:
+        return None
+    return {key: buckets}
+
+
+def _parse_v3_file(data: dict) -> tuple[dict[str, dict], dict[str, float]]:
+    """Thread-count sections and their last-used times. Raises ValueError if the file isn't a valid v3 profile."""
+    if data.get("version") != PROFILE_VERSION:
+        raise ValueError(f"not a version {PROFILE_VERSION} profile")
+    if not isinstance(data.get("fingerprint"), dict):
+        raise ValueError("missing fingerprint")
+    profiles = data.get("profiles")
+    if not isinstance(profiles, dict):
+        raise ValueError("missing profiles")
+    sections: dict[str, dict] = {}
+    for key, buckets in profiles.items():
+        if not _is_thread_key(key):
+            raise ValueError(f"bad profile key {key!r}")
+        sections[key] = _dump_bucket_map(_parse_bucket_map(buckets))
+    return sections, _parse_used(data.get("profile_used"))
+
+
+def _sections_for_merge(data, fingerprint: dict) -> tuple[dict[str, dict], dict[str, float]] | None:
+    """Other thread-count sections from an existing file, or None if it shouldn't be merged into a new save."""
+    if not isinstance(data, dict) or not isinstance(data.get("version"), int):
+        return None
+    if not _fingerprint_matches(data.get("fingerprint"), fingerprint):
+        return None
+    if data["version"] == PROFILE_VERSION:
+        try:
+            return _parse_v3_file(data)
+        except ValueError:
+            return None
+    if data["version"] == 2:
+        migrated = _parse_v2_section(data, fingerprint)
+        if migrated is None:
+            return None
+        return migrated, {key: 0.0 for key in migrated}
+    return None
+
+
+def _trim_sections(
+    sections: dict[str, dict], used: dict[str, float], current: str
+) -> tuple[dict[str, dict], dict[str, float]]:
+    if current not in sections or len(sections) <= MAX_THREAD_PROFILES:
+        keep = set(sections)
+    else:
+        others = sorted((key for key in sections if key != current), key=lambda key: used.get(key, 0.0), reverse=True)
+        keep = {current, *others[: MAX_THREAD_PROFILES - 1]}
+    return {key: sections[key] for key in sorted(keep, key=int)}, {key: used[key] for key in keep if key in used}
+
+
 class GpuProfile:
     """Thread-safe: the hashing workers record timings while the download thread asks where to send videos."""
 
-    def __init__(self, path: Path | str | None, fingerprint: dict):
+    def __init__(self, path: Path | str | None, fingerprint: dict, hash_threads: int = 1):
         self.path = Path(path) if path is not None else None
-        self.fingerprint = dict(fingerprint)
+        self.fingerprint = _hardware_only(dict(fingerprint))
+        self.hash_threads = _normalize_threads(hash_threads)
         self._stats: dict[str, dict[str, DeviceStats]] = {}
         self._lock = threading.Lock()
         self._save_lock = threading.Lock()
@@ -242,13 +375,17 @@ class GpuProfile:
         self.save_error_reported = False
 
     @classmethod
-    def load(cls, path: Path | str | None, fingerprint: dict, reset: bool = False) -> tuple[GpuProfile, str]:
-        """The saved profile and LOADED, or an empty one and why (NEW, RESET, CORRUPT, HARDWARE_CHANGED, STALE).
+    def load(
+        cls, path: Path | str | None, fingerprint: dict, reset: bool = False, hash_threads: int = 1
+    ) -> tuple[GpuProfile, str]:
+        """The saved profile and LOADED, or an empty one and why (NEW, NEW_THREADS, RESET, CORRUPT,
+        HARDWARE_CHANGED, STALE).
 
         Never raises: anything wrong with the file just means starting from the fixed rules. A bad file is
-        overwritten at the next save.
+        overwritten at the next save. Other thread-count sections are left in the file until then, unless this
+        was a reset, a hardware change, or an unreadable older format (those start a fresh file on the next save).
         """
-        profile = cls(path, fingerprint)
+        profile = cls(path, fingerprint, hash_threads=hash_threads)
         if reset:
             remove_profile(path)
             return profile, RESET
@@ -261,18 +398,29 @@ class GpuProfile:
             return profile, NEW
         except Exception:
             return profile, CORRUPT
-        if not isinstance(data, dict):
+        if not isinstance(data, dict) or not isinstance(data.get("version"), int):
             return profile, CORRUPT
-        if isinstance(data.get("version"), int) and data.get("version") != PROFILE_VERSION:
+        if data["version"] == PROFILE_VERSION:
+            if not isinstance(data.get("fingerprint"), dict) or not isinstance(data.get("profiles"), dict):
+                return profile, CORRUPT
+            if not _fingerprint_matches(data["fingerprint"], profile.fingerprint):
+                return profile, HARDWARE_CHANGED
+            try:
+                sections, _used = _parse_v3_file(data)
+            except ValueError:
+                return profile, CORRUPT
+        elif data["version"] == 2:
+            migrated = _parse_v2_section(data, profile.fingerprint)
+            if migrated is None:
+                return profile, STALE
+            sections = migrated
+        else:
             return profile, STALE
-        try:
-            stats = _parse_buckets(data)
-        except Exception:
-            return profile, CORRUPT
-        if data["fingerprint"] != profile.fingerprint:
-            return profile, HARDWARE_CHANGED
-        profile._stats = stats
-        return profile, LOADED
+        key = _thread_key(profile.hash_threads)
+        if key in sections and sections[key]:
+            profile._stats = _parse_bucket_map(sections[key])
+            return profile, LOADED
+        return profile, NEW_THREADS
 
     def record(
         self,
@@ -354,26 +502,25 @@ class GpuProfile:
 
     def to_json(self) -> dict:
         with self._lock:
-            buckets = {}
-            for key in sorted(self._stats):
-                entry = {
-                    device: {"seconds_per_video_second": round(stats.estimate, 6), "samples": stats.samples}
-                    for device, stats in sorted(self._stats[key].items())
-                    if stats.ready()
-                }
-                if entry:
-                    buckets[key] = entry
-            return {"version": PROFILE_VERSION, "fingerprint": dict(self.fingerprint), "buckets": buckets}
+            key = _thread_key(self.hash_threads)
+            now = time.time()
+            return {
+                "version": PROFILE_VERSION,
+                "fingerprint": dict(self.fingerprint),
+                "profiles": {key: _dump_bucket_map(self._stats)},
+                "profile_used": {key: now},
+            }
 
     def save(self) -> bool:
         """Write the profile if anything new was learned (a temporary file, then replaced in one step, so a crash
-        can't leave half a file). Never raises: False and save_error if it couldn't be written."""
+        can't leave half a file). Other thread-count sections already in the file are kept. Never raises: False and
+        save_error if it couldn't be written."""
         with self._save_lock:
             with self._lock:
                 if not self._dirty or self.path is None:
                     return True
                 self._dirty = False
-            data = self.to_json()
+            data = self._merged_json()
             tmp = self.path.with_name(f"{self.path.name}.{os.getpid()}.tmp")
             try:
                 with open(tmp, "w", encoding="utf-8") as file:
@@ -389,3 +536,30 @@ class GpuProfile:
                 return False
             self.save_error = None
             return True
+
+    def _merged_json(self) -> dict:
+        data = self.to_json()
+        key = next(iter(data["profiles"]))
+        sections = dict(data["profiles"])
+        used = dict(data["profile_used"])
+        if self.path is not None:
+            try:
+                with open(self.path, encoding="utf-8") as file:
+                    existing = json.load(file)
+            except FileNotFoundError:
+                existing = None
+            except Exception:
+                existing = None
+            merged = _sections_for_merge(existing, self.fingerprint) if existing is not None else None
+            if merged is not None:
+                other_sections, other_used = merged
+                other_sections.pop(key, None)
+                sections = {**other_sections, **sections}
+                used = {**other_used, **used}
+        sections, used = _trim_sections(sections, used, key)
+        return {
+            "version": PROFILE_VERSION,
+            "fingerprint": dict(self.fingerprint),
+            "profiles": sections,
+            "profile_used": used,
+        }

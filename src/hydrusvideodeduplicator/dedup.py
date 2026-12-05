@@ -195,6 +195,7 @@ GPU_PROFILE_CORRUPT = "WARNING: Couldn't read the GPU profile, so auto mode star
 GPU_PROFILE_NEW_HARDWARE = "Hardware changed, so auto mode is relearning your CPU and GPU speeds."
 GPU_PROFILE_UPDATED = "The GPU profile format changed, so auto mode is relearning your CPU and GPU speeds."
 GPU_PROFILE_RESET = "GPU profile reset."
+GPU_PROFILE_NEW_THREADS = "Auto mode is learning speeds for {} CPU threads."
 
 
 def gpu_profile_save_failed_message(error: str) -> str:
@@ -212,7 +213,9 @@ def setup_gpu_profile(db_dir, job_count: int, reset: bool, active: bool) -> GpuP
                 print(f"[bright_blue]{GPU_PROFILE_RESET}")
                 print()
             return None
-        profile, status = GpuProfile.load(path, gpu_profile.hardware_fingerprint(job_count), reset=reset)
+        profile, status = GpuProfile.load(
+            path, gpu_profile.hardware_fingerprint(), reset=reset, hash_threads=resolve_job_count(job_count, logical_cpu_count())
+        )
     except Exception:
         return None
     if status == gpu_profile.CORRUPT:
@@ -226,6 +229,9 @@ def setup_gpu_profile(db_dir, job_count: int, reset: bool, active: bool) -> GpuP
         print()
     elif status == gpu_profile.STALE:
         print(f"[bright_blue]{GPU_PROFILE_UPDATED}")
+        print()
+    elif status == gpu_profile.NEW_THREADS:
+        print(f"[bright_blue]{GPU_PROFILE_NEW_THREADS.format(profile.hash_threads)}")
         print()
     return profile
 

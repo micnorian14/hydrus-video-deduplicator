@@ -14,6 +14,7 @@ from hydrusvideodeduplicator.gpu_profile import (
     LOADED,
     MIN_SAMPLES,
     NEW,
+    NEW_THREADS,
     RESET,
     STALE,
     DeviceStats,
@@ -28,9 +29,9 @@ from .test_gpu_decode_auto import _FakeDb, _FakePhash
 FP = {"cpu": "Test CPU", "logical_cpus": 12, "gpu": "Test GPU", "driver": "1.0", "gpu_device": "", "pyav": "19"}
 
 
-def _profile(path=None, kinds=None) -> GpuProfile:
+def _profile(path=None, kinds=None, hash_threads=1) -> GpuProfile:
     """A profile with measured speeds: kinds = {(codec, w, h): (cpu cost or None, gpu cost or None)}."""
-    profile = GpuProfile(path, FP)
+    profile = GpuProfile(path, FP, hash_threads=hash_threads)
     for (codec, w, h), costs in (kinds or {}).items():
         for on_gpu, cost in ((False, costs[0]), (True, costs[1])):
             if cost is not None:
@@ -209,7 +210,7 @@ class TestSaveLoad(unittest.TestCase):
         profile = GpuProfile(self.path, FP)
         profile.record("h264", 1920, 1080, 1.0, False, 1.0)
         self.assertTrue(profile.save())
-        self.assertEqual(json.loads(self.path.read_text())["buckets"], {})
+        self.assertEqual(json.loads(self.path.read_text())["profiles"]["1"], {})
 
     def test_nothing_learned_nothing_written(self):
         self.assertTrue(GpuProfile(self.path, FP).save())
@@ -223,14 +224,14 @@ class TestSaveLoad(unittest.TestCase):
     def test_corrupt_files(self):
         good = _profile(self.path, kinds={("h264", 1920, 1080): (1.0, 0.5)}).to_json()
         bad_estimate = json.loads(json.dumps(good))
-        bad_estimate["buckets"]["h264:1080p:8b420"]["gpu"]["seconds_per_video_second"] = -1
+        bad_estimate["profiles"]["1"]["h264:1080p:8b420"]["gpu"]["seconds_per_video_second"] = -1
         bad_samples = json.loads(json.dumps(good))
-        bad_samples["buckets"]["h264:1080p:8b420"]["cpu"]["samples"] = "lots"
+        bad_samples["profiles"]["1"]["h264:1080p:8b420"]["cpu"]["samples"] = "lots"
         for content in [
             "{not json",
             "",
             "[]",
-            json.dumps({"version": 2, "fingerprint": FP}),
+            json.dumps({"version": 3, "fingerprint": FP}),
             json.dumps(bad_estimate),
             json.dumps(bad_samples),
         ]:
@@ -302,7 +303,7 @@ class TestSetup(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.dir = Path(self._tmp.name)
         self.path = self.dir / gpu_profile.PROFILE_FILE_NAME
-        patcher = mock.patch.object(gpu_profile, "hardware_fingerprint", lambda threads: dict(FP))
+        patcher = mock.patch.object(gpu_profile, "hardware_fingerprint", lambda: dict(FP))
         patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -338,20 +339,199 @@ class TestSetup(unittest.TestCase):
     def test_bad_db_dir_never_raises(self):
         self.assertIsInstance(dedup.setup_gpu_profile(mock.MagicMock(), 11, reset=False, active=True), GpuProfile)
 
+    def test_new_thread_count_learns_without_hardware_message(self):
+        _profile(self.path, kinds={("h264", 1920, 1080): (1.0, 0.5)}, hash_threads=6).save()
+        with mock.patch.object(dedup, "print") as printed:
+            profile = dedup.setup_gpu_profile(self.dir, 12, reset=False, active=True)
+        self.assertIsInstance(profile, GpuProfile)
+        self.assertEqual(profile.estimates("h264", 1920, 1080), (None, None))
+        text = " ".join(str(c) for c in printed.call_args_list)
+        self.assertIn("learning speeds for 12 CPU threads", text)
+        self.assertNotIn("Hardware changed", text)
+
 
 class TestFingerprint(unittest.TestCase):
     def test_fingerprint_without_nvidia_smi(self):
         with mock.patch.object(gpu_profile.subprocess, "run", side_effect=FileNotFoundError):
-            fingerprint = gpu_profile.hardware_fingerprint(4)
-        self.assertEqual((fingerprint["gpu"], fingerprint["driver"], fingerprint["hash_threads"]), ("", "", 4))
+            fingerprint = gpu_profile.hardware_fingerprint()
+        self.assertEqual((fingerprint["gpu"], fingerprint["driver"]), ("", ""))
+        self.assertNotIn("hash_threads", fingerprint)
         self.assertTrue(fingerprint["logical_cpus"] >= 1)
         json.dumps(fingerprint)
 
     def test_fingerprint_reads_gpu(self):
         result = mock.Mock(returncode=0, stdout="NVIDIA GeForce RTX 5070 Ti, 581.57\n")
         with mock.patch.object(gpu_profile.subprocess, "run", return_value=result):
-            fingerprint = gpu_profile.hardware_fingerprint(4)
+            fingerprint = gpu_profile.hardware_fingerprint()
         self.assertEqual((fingerprint["gpu"], fingerprint["driver"]), ("NVIDIA GeForce RTX 5070 Ti", "581.57"))
+
+
+class TestThreadProfiles(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self._tmp.name)
+        self.path = self.dir / gpu_profile.PROFILE_FILE_NAME
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _load(self, hash_threads, fingerprint=FP, reset=False):
+        return GpuProfile.load(self.path, fingerprint, reset=reset, hash_threads=hash_threads)
+
+    def _saved(self):
+        return json.loads(self.path.read_text(encoding="utf-8"))
+
+    def test_switching_threads_keeps_each_section(self):
+        _profile(self.path, kinds={("h264", 1920, 1080): (1.0, 0.5)}, hash_threads=6).save()
+        profile, status = self._load(12)
+        self.assertEqual(status, NEW_THREADS)
+        self.assertEqual(profile.estimates("h264", 1920, 1080), (None, None))
+        self.assertNotEqual(status, HARDWARE_CHANGED)
+        for _ in range(MIN_SAMPLES):
+            profile.record("h264", 1920, 1080, 1.0, False, 2.0)
+            profile.record("h264", 1920, 1080, 1.0, True, 0.2)
+        self.assertTrue(profile.save())
+        again_six, status = self._load(6)
+        self.assertEqual(status, LOADED)
+        self.assertEqual(again_six.estimates("h264", 1920, 1080), (1.0, 0.5))
+        twelve, status = self._load(12)
+        self.assertEqual(status, LOADED)
+        self.assertEqual(twelve.estimates("h264", 1920, 1080), (2.0, 0.2))
+        self.assertEqual(set(self._saved()["profiles"]), {"6", "12"})
+
+    def test_thread_switch_is_not_a_hardware_change(self):
+        _profile(self.path, kinds={("h264", 1920, 1080): (1.0, 0.5)}, hash_threads=6).save()
+        _loaded, status = self._load(12)
+        self.assertEqual(status, NEW_THREADS)
+        self.assertNotEqual(status, HARDWARE_CHANGED)
+
+    def test_hardware_change_clears_all_sections(self):
+        _profile(self.path, kinds={("h264", 1920, 1080): (1.0, 0.5)}, hash_threads=6).save()
+        twelve = _profile(self.path, kinds={("hevc", 1920, 1080): (0.8, 0.4)}, hash_threads=12)
+        self.assertTrue(twelve.save())
+        self.assertEqual(set(self._saved()["profiles"]), {"6", "12"})
+        profile, status = self._load(6, fingerprint={**FP, "gpu": "Other GPU"})
+        self.assertEqual(status, HARDWARE_CHANGED)
+        self.assertEqual(profile.estimates("h264", 1920, 1080), (None, None))
+        self.assertEqual(profile.estimates("hevc", 1920, 1080), (None, None))
+        for _ in range(MIN_SAMPLES):
+            profile.record("vp9", 1280, 720, 1.0, False, 1.0)
+        self.assertTrue(profile.save())
+        saved = self._saved()
+        self.assertEqual(saved["fingerprint"]["gpu"], "Other GPU")
+        self.assertEqual(set(saved["profiles"]), {"6"})
+        self.assertIn("vp9:720p:8b420", saved["profiles"]["6"])
+        self.assertNotIn("h264:1080p:8b420", saved["profiles"]["6"])
+        old, status = self._load(6)
+        self.assertEqual(status, HARDWARE_CHANGED)
+        self.assertEqual(old.estimates("h264", 1920, 1080), (None, None))
+        self.assertEqual(old.estimates("hevc", 1920, 1080), (None, None))
+
+    def test_reset_clears_all_sections(self):
+        _profile(self.path, kinds={("h264", 1920, 1080): (1.0, 0.5)}, hash_threads=6).save()
+        _profile(self.path, kinds={("hevc", 1920, 1080): (0.8, 0.4)}, hash_threads=12).save()
+        profile, status = self._load(6, reset=True)
+        self.assertEqual(status, RESET)
+        self.assertFalse(self.path.exists())
+        self.assertEqual(profile.estimates("h264", 1920, 1080), (None, None))
+        self.assertEqual(profile.estimates("hevc", 1920, 1080), (None, None))
+
+    def test_v2_migrates_when_thread_count_is_recorded(self):
+        v2 = _profile(kinds={("h264", 1920, 1080): (1.0, 0.5)}, hash_threads=6).to_json()
+        v2 = {
+            "version": 2,
+            "fingerprint": {**FP, "hash_threads": 6},
+            "buckets": v2["profiles"]["6"],
+        }
+        self.path.write_text(json.dumps(v2), encoding="utf-8")
+        loaded, status = self._load(6)
+        self.assertEqual(status, LOADED)
+        self.assertEqual(loaded.estimates("h264", 1920, 1080), (1.0, 0.5))
+        other, status = self._load(12)
+        self.assertEqual(status, NEW_THREADS)
+        self.assertEqual(other.estimates("h264", 1920, 1080), (None, None))
+        for _ in range(MIN_SAMPLES):
+            other.record("h264", 1920, 1080, 1.0, False, 3.0)
+        self.assertTrue(other.save())
+        saved = self._saved()
+        self.assertEqual(saved["version"], 3)
+        self.assertEqual(saved["profiles"]["6"]["h264:1080p:8b420"]["cpu"]["seconds_per_video_second"], 1.0)
+        self.assertIn("h264:1080p:8b420", saved["profiles"]["12"])
+        self.assertNotIn("hash_threads", saved["fingerprint"])
+
+    def test_v2_without_matching_fingerprint_is_discarded(self):
+        v2 = {
+            "version": 2,
+            "fingerprint": {**FP, "hash_threads": 6, "gpu": "Other GPU"},
+            "buckets": {
+                "h264:1080p:8b420": {
+                    "cpu": {"seconds_per_video_second": 1.0, "samples": 5},
+                    "gpu": {"seconds_per_video_second": 0.5, "samples": 5},
+                }
+            },
+        }
+        self.path.write_text(json.dumps(v2), encoding="utf-8")
+        profile, status = self._load(6)
+        self.assertEqual(status, STALE)
+        self.assertEqual(profile.estimates("h264", 1920, 1080), (None, None))
+        v2["fingerprint"] = dict(FP)  # matching hardware, but no recorded thread count
+        self.path.write_text(json.dumps(v2), encoding="utf-8")
+        profile, status = self._load(6)
+        self.assertEqual(status, STALE)
+        self.assertEqual(profile.estimates("h264", 1920, 1080), (None, None))
+
+    def test_corrupt_file_still_starts_fresh(self):
+        self.path.write_text("{not json", encoding="utf-8")
+        profile, status = self._load(6)
+        self.assertEqual(status, CORRUPT)
+        self.assertEqual(profile.estimates("h264", 1920, 1080), (None, None))
+        self.path.write_bytes(b"\xff\xfe\x00garbage")
+        self.assertEqual(self._load(12)[1], CORRUPT)
+
+    def test_save_preserves_other_sections(self):
+        _profile(self.path, kinds={("h264", 1920, 1080): (1.0, 0.5)}, hash_threads=6).save()
+        twelve = GpuProfile(self.path, FP, hash_threads=12)
+        twelve.record("hevc", 1920, 1080, 1.0, False, 1.0)  # not enough samples to keep
+        self.assertTrue(twelve.save())
+        saved = self._saved()
+        self.assertEqual(set(saved["profiles"]), {"6", "12"})
+        self.assertEqual(saved["profiles"]["6"]["h264:1080p:8b420"]["cpu"]["seconds_per_video_second"], 1.0)
+        self.assertEqual(saved["profiles"]["12"], {})
+
+    def test_sections_do_not_mix_stats(self):
+        _profile(self.path, kinds={("h264", 1920, 1080): (1.0, 0.5)}, hash_threads=6).save()
+        _profile(self.path, kinds={("h264", 1920, 1080): (2.0, 0.2), ("hevc", 1280, 720): (0.9, 0.3)}, hash_threads=12).save()
+        six, _ = self._load(6)
+        twelve, _ = self._load(12)
+        self.assertEqual(six.estimates("h264", 1920, 1080), (1.0, 0.5))
+        self.assertEqual(six.estimates("hevc", 1280, 720), (None, None))
+        self.assertEqual(twelve.estimates("h264", 1920, 1080), (2.0, 0.2))
+        self.assertEqual(twelve.estimates("hevc", 1280, 720), (0.9, 0.3))
+        self.assertTrue(six.prefers_gpu("h264", 1920, 1080))
+        self.assertTrue(twelve.prefers_gpu("h264", 1920, 1080))
+
+    def test_oldest_section_is_dropped_when_full(self):
+        now = 1_700_000_000
+        profiles = {}
+        used = {}
+        for i, threads in enumerate(("2", "3", "4", "5")):
+            profiles[threads] = {
+                "h264:1080p:8b420": {
+                    "cpu": {"seconds_per_video_second": 1.0 + i, "samples": 5},
+                    "gpu": {"seconds_per_video_second": 0.5, "samples": 5},
+                }
+            }
+            used[threads] = now + i
+        self.path.write_text(
+            json.dumps({"version": 3, "fingerprint": FP, "profiles": profiles, "profile_used": used}),
+            encoding="utf-8",
+        )
+        profile = _profile(self.path, kinds={("vp9", 1280, 720): (1.2, 0.6)}, hash_threads=6)
+        self.assertTrue(profile.save())
+        saved = self._saved()
+        self.assertEqual(set(saved["profiles"]), {"3", "4", "5", "6"})
+        self.assertIn("vp9:720p:8b420", saved["profiles"]["6"])
+        self.assertNotIn("2", saved["profiles"])
 
 
 class TestAutoPipelineWithProfile(unittest.TestCase):
@@ -415,7 +595,7 @@ class TestAutoPipelineWithProfile(unittest.TestCase):
             self.assertEqual(stats.success_hash_count, 8)
             self.assertEqual(profile.samples("h264", 1280, 720, on_gpu=False), 8)
             self.assertTrue(path.exists())  # saved at the end of the run
-            self.assertIn("h264:720p:8b420", json.loads(path.read_text())["buckets"])
+            self.assertIn("h264:720p:8b420", json.loads(path.read_text())["profiles"]["1"])
             self.assertEqual(json.loads(path.read_text())["version"], gpu_profile.PROFILE_VERSION)
 
     def test_cpu_never_takes_measured_heavy_gpu_videos(self):
