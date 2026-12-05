@@ -57,11 +57,6 @@ from hydrusvideodeduplicator.dedup import (
 )
 from hydrusvideodeduplicator.gui import stylesheet
 
-# How long closing the window waits for the worker to stop on its own before forcing it (a forced stop can cut off
-# a database write, so it is only a last resort).
-WORKER_STOP_TIMEOUT_MS = 60_000
-
-
 @dataclass
 class HydrusRequestParameters:
     api_url: str
@@ -391,6 +386,7 @@ class MainWindow(QWidget):
     def __init__(self, logger: logging.Logger, config: Config):
         super().__init__()
         self._shutting_down = False
+        self._waiting_for_worker_stop = False
         self.logger = logger
         self.config = config
 
@@ -671,30 +667,41 @@ If you change this value you should clear the search cache. This isn't cleared a
         self.init_db_requested.emit(self.config.dedupe_database_dir)
 
     def closeEvent(self, event):
-        """Shut the worker thread down before the window goes away."""
-        self._shutting_down = True
+        """Ask the worker to stop and keep the window open until it finishes. Never kill the thread."""
+        if self._waiting_for_worker_stop:
+            # Already waiting for the worker. A second close must not force-kill it.
+            event.ignore()
+            return
 
         available_skip_permits = self.should_skip_step_semaphore.available()
         if available_skip_permits > 0:
             self.should_skip_step_semaphore.tryAcquire(available_skip_permits)
 
         try:
-            if self.worker_thread is not None and self.worker_thread.isRunning():
-                # Ask the worker to stop at its next check (the skip flag above, and the interruption request), then
-                # end the thread's event loop once its current task returns, so it is never cut off mid-write.
-                self.worker_thread.requestInterruption()
-                self.worker_thread.quit()
-                if not self.worker_thread.wait(WORKER_STOP_TIMEOUT_MS):
-                    # Last resort only: the worker ignored the stop request for WORKER_STOP_TIMEOUT_MS.
-                    print_and_log(
-                        self.logger, "Worker thread did not stop in time. Forcing it to stop.", logging.WARNING
-                    )
-                    self.worker_thread.terminate()
-                    self.worker_thread.wait()
+            thread = self.worker_thread
+            if thread is not None and thread.isRunning():
+                # Ask the worker to stop at its next check (the skip flag above, and the interruption request),
+                # then end the thread's event loop once its current task returns.
+                self._shutting_down = True
+                self._waiting_for_worker_stop = True
+                self.progress_label.setText("Stopping, finishing the current step...")
+                thread.requestInterruption()
+                thread.quit()
+                if thread.isRunning():
+                    thread.finished.connect(self._close_after_worker_stops)
+                    event.ignore()
+                    return
+                self._waiting_for_worker_stop = False
         except RuntimeError:
             # Thread may have already been deleted.
             pass
+
+        self._shutting_down = True
         super().closeEvent(event)
+
+    def _close_after_worker_stops(self):
+        self._waiting_for_worker_stop = False
+        self.close()
 
     @ignore_after_close
     def progress_updated_callback(self, progress: DedupeProgress):
