@@ -6,9 +6,9 @@ The profile is a small JSON file next to the dedupe database (gpu_profile.json),
 for the codecs tested (H.264, HEVC, VP8, VP9). MPEG-4 and WMV3 can differ by a few bits but still score as a full
 match, so the profile only changes speed.
 
-Each hashed video is timed on the worker that hashed it and grouped by codec and resolution (a "kind"). Time is
-measured per second of video, so short and long videos of the same kind compare fairly. A kind's speed on a device is
-only used after MIN_SAMPLES videos were timed there; until then the fixed rules decide.
+Each hashed video is timed on the worker that hashed it and grouped by codec, resolution and pixel format (bit depth
+and chroma, a "kind"). Time is measured per second of video, so short and long videos of the same kind compare fairly.
+A kind's speed on a device is only used after MIN_SAMPLES videos were timed there; until then the fixed rules decide.
 """
 
 from __future__ import annotations
@@ -24,10 +24,10 @@ import threading
 from collections import deque
 from pathlib import Path
 
-from .hashing import prefers_gpu_decode
+from .hashing import format_group, prefers_gpu_decode
 
 PROFILE_FILE_NAME = "gpu_profile.json"
-PROFILE_VERSION = 1
+PROFILE_VERSION = 2
 # A device's speed for a kind of video is only used after this many videos of that kind were timed on it.
 MIN_SAMPLES = 5
 # Retuning: the median of the last RECENT_SAMPLES timings (once there are at least MIN_RECENT) moves the estimate
@@ -63,6 +63,8 @@ NEW = "new"
 RESET = "reset"
 CORRUPT = "corrupt"
 HARDWARE_CHANGED = "hardware_changed"
+# An older gpu_profile.json (before pixel-format grouping). The saved speeds are discarded and auto mode relearns.
+STALE = "stale"
 
 CPU = "cpu"
 GPU = "gpu"
@@ -85,8 +87,13 @@ def codec_group(codec: str | None) -> str:
     return codec or "unknown"
 
 
-def bucket_key(codec: str | None, width: int | None, height: int | None) -> str:
-    return f"{codec_group(codec)}:{resolution_bucket(width, height)}"
+def bucket_key(codec: str | None, width: int | None, height: int | None, pix_fmt: str | None = None) -> str:
+    return f"{codec_group(codec)}:{resolution_bucket(width, height)}:{format_group(pix_fmt)}"
+
+
+def _info_pix_fmt(info) -> str | None:
+    """Pixel format from a probe_video_details() tuple, or None for an older 4-tuple (treated as 8-bit 4:2:0)."""
+    return info[4] if info is not None and len(info) > 4 else None
 
 
 def _cpu_name() -> str:
@@ -197,7 +204,7 @@ def _valid_number(value, positive_int: bool = False) -> bool:
 def _parse_buckets(data) -> dict[str, dict[str, DeviceStats]]:
     """The speeds in a loaded profile. Raises ValueError if the file isn't a valid profile."""
     if not isinstance(data, dict) or data.get("version") != PROFILE_VERSION:
-        raise ValueError("not a version 1 profile")
+        raise ValueError(f"not a version {PROFILE_VERSION} profile")
     buckets = data.get("buckets")
     if not isinstance(data.get("fingerprint"), dict) or not isinstance(buckets, dict):
         raise ValueError("missing fingerprint or buckets")
@@ -236,7 +243,7 @@ class GpuProfile:
 
     @classmethod
     def load(cls, path: Path | str | None, fingerprint: dict, reset: bool = False) -> tuple[GpuProfile, str]:
-        """The saved profile and LOADED, or an empty one and why (NEW, RESET, CORRUPT, HARDWARE_CHANGED).
+        """The saved profile and LOADED, or an empty one and why (NEW, RESET, CORRUPT, HARDWARE_CHANGED, STALE).
 
         Never raises: anything wrong with the file just means starting from the fixed rules. A bad file is
         overwritten at the next save.
@@ -254,6 +261,10 @@ class GpuProfile:
             return profile, NEW
         except Exception:
             return profile, CORRUPT
+        if not isinstance(data, dict):
+            return profile, CORRUPT
+        if isinstance(data.get("version"), int) and data.get("version") != PROFILE_VERSION:
+            return profile, STALE
         try:
             stats = _parse_buckets(data)
         except Exception:
@@ -264,7 +275,14 @@ class GpuProfile:
         return profile, LOADED
 
     def record(
-        self, codec: str | None, width: int | None, height: int | None, duration: float | None, on_gpu: bool, seconds
+        self,
+        codec: str | None,
+        width: int | None,
+        height: int | None,
+        duration: float | None,
+        on_gpu: bool,
+        seconds,
+        pix_fmt: str | None = None,
     ) -> bool:
         """Add one video's hashing time on the GPU or CPU worker. False (ignored) if it can't be used."""
         if duration is None or seconds is None:
@@ -276,37 +294,44 @@ class GpuProfile:
         if not (math.isfinite(duration) and math.isfinite(seconds)) or duration <= 0 or seconds <= 0:
             return False
         cost = seconds / max(duration, MIN_DURATION_S)
-        key = bucket_key(codec, width, height)
+        key = bucket_key(codec, width, height, pix_fmt)
         with self._lock:
             self._stats.setdefault(key, {}).setdefault(GPU if on_gpu else CPU, DeviceStats()).add(cost)
             self._dirty = True
         return True
 
-    def estimates(self, codec: str | None, width: int | None, height: int | None) -> tuple[float | None, float | None]:
+    def estimates(
+        self, codec: str | None, width: int | None, height: int | None, pix_fmt: str | None = None
+    ) -> tuple[float | None, float | None]:
         """(CPU, GPU) seconds per second of video for this kind, each None until it has MIN_SAMPLES timings."""
         with self._lock:
-            entry = self._stats.get(bucket_key(codec, width, height), {})
+            entry = self._stats.get(bucket_key(codec, width, height, pix_fmt), {})
             return tuple(
                 entry[device].estimate if device in entry and entry[device].ready() else None for device in (CPU, GPU)
             )
 
-    def samples(self, codec: str | None, width: int | None, height: int | None, on_gpu: bool) -> int:
+    def samples(
+        self, codec: str | None, width: int | None, height: int | None, on_gpu: bool, pix_fmt: str | None = None
+    ) -> int:
         with self._lock:
-            stats = self._stats.get(bucket_key(codec, width, height), {}).get(GPU if on_gpu else CPU)
+            stats = self._stats.get(bucket_key(codec, width, height, pix_fmt), {}).get(GPU if on_gpu else CPU)
             return stats.samples if stats else 0
 
-    def prefers_gpu(self, codec: str | None, width: int | None, height: int | None) -> bool:
+    def prefers_gpu(
+        self, codec: str | None, width: int | None, height: int | None, pix_fmt: str | None = None
+    ) -> bool:
         """Where to send a video: the faster device once both are measured for its kind, else the fixed rules."""
-        cpu, gpu = self.estimates(codec, width, height)
+        cpu, gpu = self.estimates(codec, width, height, pix_fmt)
         if cpu is not None and gpu is not None:
             return gpu < cpu
-        return prefers_gpu_decode(codec, width, height)
+        return prefers_gpu_decode(codec, width, height, pix_fmt)
 
     def gpu_may_help(self, info) -> bool:
         """An idle GPU worker may take this CPU video unless it's measured to be much slower on the GPU."""
         if info is None:
             return True
-        cpu, gpu = self.estimates(*info[:3])
+        pix_fmt = _info_pix_fmt(info)
+        cpu, gpu = self.estimates(*info[:3], pix_fmt)
         if cpu is None or gpu is None:
             return True
         return gpu <= cpu * GPU_HELP_MAX_RATIO
@@ -316,10 +341,11 @@ class GpuProfile:
         to time a kind it hasn't measured yet."""
         if info is None:
             return False
-        cpu, gpu = self.estimates(*info[:3])
+        pix_fmt = _info_pix_fmt(info)
+        cpu, gpu = self.estimates(*info[:3], pix_fmt)
         if cpu is not None and gpu is not None:
             return cpu <= gpu * CPU_HELP_MAX_RATIO
-        return explore and cpu is None and self.samples(*info[:3], on_gpu=False) < MIN_SAMPLES
+        return explore and cpu is None and self.samples(*info[:3], on_gpu=False, pix_fmt=pix_fmt) < MIN_SAMPLES
 
     def learned_kinds(self) -> int:
         """How many kinds of video have speeds measured on both devices."""

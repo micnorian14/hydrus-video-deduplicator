@@ -15,11 +15,13 @@ from hydrusvideodeduplicator.gpu_profile import (
     MIN_SAMPLES,
     NEW,
     RESET,
+    STALE,
     DeviceStats,
     GpuProfile,
     bucket_key,
     resolution_bucket,
 )
+from hydrusvideodeduplicator.hashing import format_group
 
 from .test_gpu_decode_auto import _FakeDb, _FakePhash
 
@@ -50,9 +52,30 @@ class TestBuckets(unittest.TestCase):
         self.assertEqual(resolution_bucket(None, None), "unknown")
 
     def test_bucket_key(self):
-        self.assertEqual(bucket_key("H264", 1280, 720), "h264:720p")
-        self.assertEqual(bucket_key("h265", 1920, 1080), "hevc:1080p")
-        self.assertEqual(bucket_key(None, 1920, 1080), "unknown:1080p")
+        self.assertEqual(bucket_key("H264", 1280, 720), "h264:720p:8b420")
+        self.assertEqual(bucket_key("h265", 1920, 1080), "hevc:1080p:8b420")
+        self.assertEqual(bucket_key(None, 1920, 1080), "unknown:1080p:8b420")
+        self.assertEqual(bucket_key("h264", 1920, 1080, "yuv420p10le"), "h264:1080p:10b420")
+        self.assertEqual(bucket_key("hevc", 1920, 1080, "yuv422p10le"), "hevc:1080p:10b422")
+        self.assertEqual(bucket_key("h264", 1920, 1080, "yuv444p12le"), "h264:1080p:12b444")
+        self.assertEqual(bucket_key("h264", 1920, 1080, None), "h264:1080p:8b420")
+        self.assertEqual(bucket_key("h264", 1920, 1080, ""), "h264:1080p:8b420")
+        # Already-normalized groups pass through; missing names share the 8-bit 4:2:0 bucket.
+        self.assertEqual(bucket_key("h264", 1920, 1080, "10b422"), "h264:1080p:10b422")
+        self.assertEqual(bucket_key("h264", 1920, 1080, "mystery"), "h264:1080p:8b420")
+
+    def test_format_group(self):
+        self.assertEqual(format_group(None), "8b420")
+        self.assertEqual(format_group(""), "8b420")
+        self.assertEqual(format_group("yuv420p"), "8b420")
+        self.assertEqual(format_group("yuvj420p"), "8b420")
+        self.assertEqual(format_group("nv12"), "8b420")
+        self.assertEqual(format_group("yuv420p10le"), "10b420")
+        self.assertEqual(format_group("p010le"), "10b420")
+        self.assertEqual(format_group("yuv422p"), "8b422")
+        self.assertEqual(format_group("yuv422p10le"), "10b422")
+        self.assertEqual(format_group("yuv444p12le"), "12b444")
+        self.assertEqual(format_group("yuv420p16le"), "12b420")  # 16-bit grouped with 12-bit
 
 
 class TestRetuning(unittest.TestCase):
@@ -134,6 +157,26 @@ class TestRouting(unittest.TestCase):
         self.assertTrue(profile.gpu_may_help(("av1", 1280, 720, 10.0)))  # not measured: help (and learn)
         self.assertTrue(profile.gpu_may_help(None))  # header unreadable: same as before the profiler
 
+    def test_bit_depth_is_learned_separately(self):
+        profile = GpuProfile(None, FP)
+        for _ in range(MIN_SAMPLES):
+            # Same codec and resolution: 8-bit is fast on the GPU, 10-bit is not.
+            profile.record("h264", 2560, 1440, 1.0, True, 0.2, pix_fmt="yuv420p")
+            profile.record("h264", 2560, 1440, 1.0, False, 1.0, pix_fmt="yuv420p")
+            profile.record("h264", 2560, 1440, 1.0, True, 5.0, pix_fmt="yuv420p10le")
+            profile.record("h264", 2560, 1440, 1.0, False, 1.0, pix_fmt="yuv420p10le")
+        self.assertTrue(profile.prefers_gpu("h264", 2560, 1440, "yuv420p"))
+        self.assertFalse(profile.prefers_gpu("h264", 2560, 1440, "yuv420p10le"))
+        # A missing pixel format shares the 8-bit 4:2:0 bucket (old-style behavior).
+        self.assertEqual(
+            profile.estimates("h264", 2560, 1440, None), profile.estimates("h264", 2560, 1440, "yuv420p")
+        )
+        self.assertTrue(profile.prefers_gpu("h264", 2560, 1440, None))
+        self.assertNotEqual(
+            profile.estimates("h264", 2560, 1440, "yuv420p"),
+            profile.estimates("h264", 2560, 1440, "yuv420p10le"),
+        )
+
     def test_cpu_may_help(self):
         profile = _profile(kinds={("h264", 3840, 2160): (3.0, 1.0), ("hevc", 1920, 1080): (1.1, 1.0)})
         self.assertFalse(profile.cpu_may_help(("h264", 3840, 2160, 10.0), explore=True))  # much slower on the CPU
@@ -180,15 +223,14 @@ class TestSaveLoad(unittest.TestCase):
     def test_corrupt_files(self):
         good = _profile(self.path, kinds={("h264", 1920, 1080): (1.0, 0.5)}).to_json()
         bad_estimate = json.loads(json.dumps(good))
-        bad_estimate["buckets"]["h264:1080p"]["gpu"]["seconds_per_video_second"] = -1
+        bad_estimate["buckets"]["h264:1080p:8b420"]["gpu"]["seconds_per_video_second"] = -1
         bad_samples = json.loads(json.dumps(good))
-        bad_samples["buckets"]["h264:1080p"]["cpu"]["samples"] = "lots"
+        bad_samples["buckets"]["h264:1080p:8b420"]["cpu"]["samples"] = "lots"
         for content in [
             "{not json",
             "",
             "[]",
-            json.dumps({"version": 99, "fingerprint": FP, "buckets": {}}),
-            json.dumps({"version": 1, "fingerprint": FP}),
+            json.dumps({"version": 2, "fingerprint": FP}),
             json.dumps(bad_estimate),
             json.dumps(bad_samples),
         ]:
@@ -206,6 +248,27 @@ class TestSaveLoad(unittest.TestCase):
             profile.record("h264", 1920, 1080, 1.0, False, 1.0)
         self.assertTrue(profile.save())
         self.assertEqual(GpuProfile.load(self.path, FP)[1], LOADED)
+
+    def test_old_profile_version_is_discarded(self):
+        old = {
+            "version": 1,
+            "fingerprint": FP,
+            "buckets": {
+                "h264:1080p": {
+                    "cpu": {"seconds_per_video_second": 1.0, "samples": 5},
+                    "gpu": {"seconds_per_video_second": 0.5, "samples": 5},
+                }
+            },
+        }
+        self.path.write_text(json.dumps(old), encoding="utf-8")
+        profile, status = GpuProfile.load(self.path, FP)
+        self.assertEqual(status, STALE)
+        self.assertEqual(profile.estimates("h264", 1920, 1080), (None, None))
+        self.assertFalse(profile.prefers_gpu("h264", 1920, 1080))
+        # A later format is also discarded without being treated as corrupt.
+        old["version"] = 99
+        self.path.write_text(json.dumps(old), encoding="utf-8")
+        self.assertEqual(GpuProfile.load(self.path, FP)[1], STALE)
 
     def test_hardware_change_starts_fresh(self):
         _profile(self.path, kinds={("h264", 1920, 1080): (1.0, 0.5)}).save()
@@ -252,6 +315,20 @@ class TestSetup(unittest.TestCase):
             profile = dedup.setup_gpu_profile(self.dir, 11, reset=False, active=True)
         self.assertIsInstance(profile, GpuProfile)
         self.assertIn("Couldn't read the GPU profile", str(console.call_args))
+
+    def test_old_profile_relearns_without_a_warning(self):
+        self.path.write_text(
+            json.dumps({"version": 1, "fingerprint": dict(FP), "buckets": {"h264:1080p": {}}}),
+            encoding="utf-8",
+        )
+        with (
+            mock.patch.object(dedup, "console_print") as console,
+            mock.patch.object(dedup, "print") as printed,
+        ):
+            profile = dedup.setup_gpu_profile(self.dir, 11, reset=False, active=True)
+        self.assertIsInstance(profile, GpuProfile)
+        self.assertFalse(console.called)
+        self.assertIn("GPU profile format changed", " ".join(str(c) for c in printed.call_args_list))
 
     def test_reset_flag_outside_auto_mode_still_deletes(self):
         self.path.write_text("{}", encoding="utf-8")
@@ -338,7 +415,8 @@ class TestAutoPipelineWithProfile(unittest.TestCase):
             self.assertEqual(stats.success_hash_count, 8)
             self.assertEqual(profile.samples("h264", 1280, 720, on_gpu=False), 8)
             self.assertTrue(path.exists())  # saved at the end of the run
-            self.assertIn("h264:720p", json.loads(path.read_text())["buckets"])
+            self.assertIn("h264:720p:8b420", json.loads(path.read_text())["buckets"])
+            self.assertEqual(json.loads(path.read_text())["version"], gpu_profile.PROFILE_VERSION)
 
     def test_cpu_never_takes_measured_heavy_gpu_videos(self):
         profile = _profile(kinds={("h264", 3840, 2160): (3.0, 1.0)})
@@ -372,6 +450,31 @@ class TestAutoPipelineWithProfile(unittest.TestCase):
         ):
             stats = self._deduper(profile).add_perceptual_hashes_to_db(hashes)
         self.assertEqual((stats.gpu_decoded_count, stats.cpu_decoded_count), (2, 1))
+
+
+class TestProbePixelFormat(unittest.TestCase):
+    """A real PyAV header probe: pixel format is read without decoding."""
+
+    def test_probe_reads_pix_fmt(self):
+        from tempfile import TemporaryDirectory
+
+        from hydrusvideodeduplicator.hashing import probe_video_details
+        from hydrusvideodeduplicator.vpdqpy.vpdqpy import Vpdq
+
+        from .test_frame_rate import _write_video
+
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "sample.mp4"
+            _write_video(path, "mpeg4", 30, 8, pix_fmt="yuv420p")
+            details = probe_video_details(path.read_bytes())
+            stream = Vpdq.probe_video_stream(path.read_bytes())
+        self.assertIsNotNone(details)
+        self.assertEqual(details[0], "mpeg4")
+        self.assertEqual(details[1], 96)
+        self.assertEqual(details[2], 64)
+        self.assertEqual(details[4], "yuv420p")
+        self.assertEqual(stream[3], "yuv420p")
+        self.assertEqual(format_group(details[4]), "8b420")
 
 
 if __name__ == "__main__":

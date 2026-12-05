@@ -78,6 +78,19 @@ def _usable_guess(value: float) -> bool:
     return math.isfinite(value) and 1 <= value <= MAX_GUESSED_FPS
 
 
+def _pix_fmt_name(codec_context) -> str | None:
+    """Pixel format name from the stream header (e.g. 'yuv420p10le'), or None if it isn't set."""
+    try:
+        fmt = codec_context.format
+        name = getattr(fmt, "name", None) if fmt is not None else None
+        if name:
+            return str(name)
+    except Exception:
+        pass
+    name = getattr(codec_context, "pix_fmt", None)
+    return str(name) if name else None
+
+
 def _header_duration(container, stream) -> float | None:
     """Duration in seconds from the container or stream header (None if the header doesn't say). Nothing is decoded."""
     duration = None
@@ -212,22 +225,28 @@ class Vpdq:
         return False
 
     @staticmethod
-    def probe_video_stream(video_bytes: bytes) -> tuple[str, int, int] | None:
-        """Codec name, width and height of the first video stream, read from the container header only.
+    def probe_video_stream(video_bytes: bytes) -> tuple[str, int, int, str | None] | None:
+        """Codec name, width, height and pixel format of the first video stream, read from the container header only.
 
-        Nothing is decoded (a few milliseconds even for large files). Returns None if it can't be read.
+        Nothing is decoded (a few milliseconds even for large files). Returns None if it can't be read. The pixel
+        format is None if the header doesn't say.
         """
         try:
             with av.open(io.BytesIO(video_bytes)) as container:
                 if not container.streams.video:
                     return None
                 codec_context = container.streams.video[0].codec_context
-                return (codec_context.name or "", int(codec_context.width or 0), int(codec_context.height or 0))
+                return (
+                    codec_context.name or "",
+                    int(codec_context.width or 0),
+                    int(codec_context.height or 0),
+                    _pix_fmt_name(codec_context),
+                )
         except Exception:
             return None
 
     @staticmethod
-    def probe_video_details(video_bytes: bytes) -> tuple[str, int, int, float | None] | None:
+    def probe_video_details(video_bytes: bytes) -> tuple[str, int, int, float | None, str | None] | None:
         """probe_video_stream() plus the duration in seconds (None if the header doesn't say). Nothing is decoded."""
         try:
             with av.open(io.BytesIO(video_bytes)) as container:
@@ -240,6 +259,7 @@ class Vpdq:
                     int(codec_context.width or 0),
                     int(codec_context.height or 0),
                     _header_duration(container, stream),
+                    _pix_fmt_name(codec_context),
                 )
         except Exception:
             return None

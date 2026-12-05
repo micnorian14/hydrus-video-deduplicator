@@ -268,10 +268,12 @@ These flags decode videos on an NVIDIA GPU (CUDA/NVDEC) during the perceptual ha
 
 `--gpu-decode auto` is the one to use if you have an NVIDIA GPU. It uses the GPU and the CPU at the same time, on
 different videos, and learns which one is faster on your computer for each kind of video. It starts with these rules:
-HEVC (except very small videos) and H.264 at about 1440p and above go to the GPU, the rest to the CPU. When the GPU
-has nothing to do, it also takes CPU videos. Once auto mode has learned your speeds, an idle CPU also takes GPU videos
-it hashes nearly as fast. At the end it prints how many videos went to each. Without an NVIDIA GPU, it just uses the
-CPU.
+HEVC (except very small videos) and H.264 at about 1440p and above go to the GPU, the rest to the CPU. 10-bit H.264
+and videos with 4:2:2 or 4:4:4 color start on the CPU, because most NVIDIA cards before the Blackwell (RTX 50) series
+can't decode them. On a Blackwell card, auto mode moves them to the GPU on its own once it has timed a few of them
+and found the GPU faster. When the GPU has nothing to do, it also takes CPU videos. Once auto mode has learned your
+speeds, an idle CPU also takes GPU videos it hashes nearly as fast. At the end it prints how many videos went to each.
+Without an NVIDIA GPU, it just uses the CPU.
 
 ```sh
 python -m hydrusvideodeduplicator --api-key="YOUR_API_KEY" --gpu-decode auto
@@ -301,10 +303,12 @@ so duplicate detection isn't affected.
 - If the GPU can't decode a video (for example HEVC on an older card), that video is hashed once on the CPU instead.
   It never bounces back and forth, and auto mode learns to stop sending that kind of video to the GPU.
 - Auto mode learns your computer's speeds as it goes. Once it has timed at least 5 videos of the same kind (same
-  codec and resolution) on both the GPU and the CPU, it sends that kind to whichever was faster. Until then it uses
-  the rules above. It saves what it learned in `gpu_profile.json` next to the dedupe database, so the next run picks
-  up where this one left off. If your CPU, GPU or NVIDIA driver changes, it starts learning again. If the file can't
-  be read, it uses the rules above and starts learning again.
+  codec, resolution, bit depth and color format) on both the GPU and the CPU, it sends that kind to whichever was
+  faster. This keeps formats your GPU can't decode, such as 10-bit H.264 on an RTX 30 card, from slowing down the
+  ones it can. Until then it uses the rules above. It saves what it learned in `gpu_profile.json` next to the dedupe
+  database, so the next run picks up where this one left off. If your CPU, GPU or NVIDIA driver changes, or an update
+  changes the profile format, it starts learning again. If the file can't be read, it uses the rules above and starts
+  learning again.
 - To make it start over, add `--reset-gpu-profile` to one run. In the GUI, delete `gpu_profile.json` instead.
 
 ### `--full-speed`

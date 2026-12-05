@@ -193,6 +193,7 @@ def print_gpu_decode_status(auto: bool = False) -> str:
 # --gpu-decode auto: the profile of this computer's CPU and GPU speeds (see gpu_profile.py).
 GPU_PROFILE_CORRUPT = "WARNING: Couldn't read the GPU profile, so auto mode starts again from its default rules."
 GPU_PROFILE_NEW_HARDWARE = "Hardware changed, so auto mode is relearning your CPU and GPU speeds."
+GPU_PROFILE_UPDATED = "The GPU profile format changed, so auto mode is relearning your CPU and GPU speeds."
 GPU_PROFILE_RESET = "GPU profile reset."
 
 
@@ -222,6 +223,9 @@ def setup_gpu_profile(db_dir, job_count: int, reset: bool, active: bool) -> GpuP
         print()
     elif status == gpu_profile.HARDWARE_CHANGED:
         print(f"[bright_blue]{GPU_PROFILE_NEW_HARDWARE}")
+        print()
+    elif status == gpu_profile.STALE:
+        print(f"[bright_blue]{GPU_PROFILE_UPDATED}")
         print()
     return profile
 
@@ -1271,8 +1275,8 @@ class HydrusVideoDeduplicator:
         --gpu-decode auto: a GPU worker and a CPU worker hash different videos at the same time.
 
         * One download thread fetches the videos from Hydrus in order, at most AUTO_READY_FILES ahead (fewer when RAM
-          is low, see auto_ready_limit), and reads each video's codec and resolution from its header (no decoding) to
-          pick GPU or CPU (prefers_gpu_decode).
+          is low, see auto_ready_limit), and reads each video's codec, resolution and pixel format from its header (no
+          decoding) to pick GPU or CPU (prefers_gpu_decode).
         * Each worker takes the oldest waiting video meant for it. With AUTO_SHARE_WORK, an idle GPU worker also takes
           the oldest waiting CPU video while the CPU worker is busy. Hashes are identical for the codecs tested
           (H.264, HEVC, VP8, VP9). MPEG-4 and WMV3 can differ by a few bits but still score as a full match, so
@@ -1282,9 +1286,10 @@ class HydrusVideoDeduplicator:
           failed-page and progress updates (_save_phash_result), same as the normal loop. The order can differ.
         * No CUDA device: everything is hashed by the CPU worker.
         * With a GPU profile (self.gpu_profile, see gpu_profile.py): each video is timed, and once a kind of video
-          (codec and resolution) is measured on both devices it goes to the faster one. An idle worker may also take
-          a video meant for the busy one when the profile says it's about as fast for it (both directions), and an
-          idle CPU worker may time a few GPU videos of a kind it hasn't measured yet while the GPU has a backlog.
+          (codec, resolution and pixel format) is measured on both devices it goes to the faster one. An idle
+          worker may also take a video meant for the busy one when the profile says it's about as fast for it
+          (both directions), and an idle CPU worker may time a few GPU videos of a kind it hasn't measured yet
+          while the GPU has a backlog.
           The profile is saved at the end, and at exit after Ctrl+C.
         * Ctrl+C or the GUI's skip: no more videos are handed out. Videos still being hashed are not saved and are
           hashed again next run, like an interrupted video in the normal loop. After the skip or a normal end this
@@ -1332,7 +1337,7 @@ class HydrusVideoDeduplicator:
                     is_file = isinstance(fetched, (bytes, bytearray))  # not a download or out-of-memory error
                     info = probe_video_details(fetched) if profile is not None and is_file else None
                     if info is not None:
-                        wants_gpu = profile.prefers_gpu(*info[:3])
+                        wants_gpu = profile.prefers_gpu(*info[:3], pix_fmt=info[4] if len(info) > 4 else None)
                     else:
                         wants_gpu = use_gpu and is_file and video_prefers_gpu_decode(fetched)
                     alone = False
@@ -1400,7 +1405,12 @@ class HydrusVideoDeduplicator:
                     if profile is not None and info is not None and isinstance(result, PerceptuallyHashedFile):
                         # Timed on the worker that took it, including a GPU video that fell back to the CPU: that's
                         # what sending this kind of video to the GPU worker costs.
-                        profile.record(*info, on_gpu=on_gpu, seconds=time.perf_counter() - started)
+                        profile.record(
+                            *info[:4],
+                            on_gpu=on_gpu,
+                            seconds=time.perf_counter() - started,
+                            pix_fmt=info[4] if len(info) > 4 else None,
+                        )
                     decoded = isinstance(fetched, (bytes, bytearray))
                     used_gpu = last_decode_used_gpu() if on_gpu else False
                     decoded_on_gpu = on_gpu if used_gpu is None else used_gpu

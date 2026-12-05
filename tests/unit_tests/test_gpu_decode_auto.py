@@ -38,6 +38,19 @@ class TestPrefersGpuDecode(unittest.TestCase):
         self.assertTrue(prefers_gpu_decode("h264", 3840, 2160))
         self.assertTrue(prefers_gpu_decode("h264", 2160, 3840))  # portrait 4K
         self.assertTrue(prefers_gpu_decode("H264", 3840, 2160))
+        # Missing pixel format is treated as 8-bit 4:2:0 (same as the old rules).
+        self.assertTrue(prefers_gpu_decode("h264", 2560, 1440, None))
+        self.assertTrue(prefers_gpu_decode("h264", 2560, 1440, "yuv420p"))
+
+    def test_high_bit_depth_and_non_420_start_on_cpu(self):
+        # Hi10P and 4:2:2/4:4:4 aren't NVDEC-decodable on most cards before RTX 50.
+        self.assertFalse(prefers_gpu_decode("h264", 2560, 1440, "yuv420p10le"))
+        self.assertFalse(prefers_gpu_decode("h264", 3840, 2160, "yuv422p"))
+        self.assertFalse(prefers_gpu_decode("h264", 3840, 2160, "yuv444p"))
+        # 10-bit HEVC 4:2:0 still uses the HEVC starting rule; other chroma starts on the CPU.
+        self.assertTrue(prefers_gpu_decode("hevc", 1920, 1080, "yuv420p10le"))
+        self.assertFalse(prefers_gpu_decode("hevc", 1920, 1080, "yuv422p10le"))
+        self.assertFalse(prefers_gpu_decode("hevc", 1920, 1080, "yuv444p"))
 
     def test_everything_else_on_cpu(self):
         for codec in ["vp8", "vp9", "mpeg4", "av1", "gif", "", None]:
