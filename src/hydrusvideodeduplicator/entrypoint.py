@@ -24,6 +24,7 @@ from hydrusvideodeduplicator.config import (
     effective_job_count,
     normalize_gpu_decode_args,
     resolve_gpu_decode,
+    resolve_job_count,
 )
 from hydrusvideodeduplicator.db import DedupeDB
 from hydrusvideodeduplicator.db_tools import (
@@ -217,7 +218,7 @@ def main(
     # Default: reduced CPU use at below-normal priority. --full-speed (or --normal-priority): all cores, normal.
     full_speed = full_speed_requested(bool(full_speed) or bool(normal_priority))
     job_count = effective_job_count(job_count, full_speed)
-    apply_process_priority(full_speed=full_speed)
+    apply_process_priority(full_speed=full_speed, threads=resolve_job_count(job_count))
 
     DedupeDB.set_db_dir(dedup_database_dir)
 

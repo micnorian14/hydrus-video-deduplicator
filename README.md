@@ -127,7 +127,7 @@ A full run in the Windows console:
 
 <div align="center">
 
-![a full run of this fork in the Windows console](./docs/img/preview_run_v9.png)
+![a full run of this fork in the Windows console](./docs/img/preview_run_v10.png)
 
 </div>
 
@@ -237,6 +237,7 @@ More on running the program is in [Usage](./docs/usage.md).
 | [`--gpu-decode auto`](#gpu-decoding---gpu-decode-auto-or---gpu-decode-all) | You have an NVIDIA GPU. Recommended: hashing uses the GPU and the CPU together. `--gpu-decode all` tries to force all files to decode on the GPU. |
 | [`--reset-gpu-profile`](#gpu-decoding---gpu-decode-auto-or---gpu-decode-all) | Once, to make `--gpu-decode auto` relearn your CPU and GPU speeds. |
 | [`--full-speed`](#--full-speed) | You want the tool to use all CPU cores at full priority, even while you use your PC. |
+| [`--job-count n`](#--job-count) | You want to choose how many CPU threads decoding and hashing use, in either mode. |
 | [`--skip-repeat-pairs`](#--skip-repeat-pairs) | You want fewer Hydrus API calls while finding potential duplicates. |
 | [`--dry-run`](#--dry-run) | You want to see the pairs without sending them to Hydrus. |
 | [`--relink-search-tree`](#--relink-search-tree) | Once, if the program warns about search tree issues. |
@@ -333,12 +334,24 @@ python -m hydrusvideodeduplicator --api-key="YOUR_API_KEY" --full-speed
 - You can also set the environment variable `HVD_FULL_SPEED=1`. The GUI ignores command line flags, so use the
   environment variable there.
 - `--normal-priority` and `HVD_NORMAL_PRIORITY=1` still work and do the same as `--full-speed`.
-- To pick the number of CPU threads yourself, use `--job-count` (or `JOB_COUNT`) in either mode. It limits both
-  decoding and hashing. `0` uses all CPU threads, `-1` all but one and `-2` all but two. With `--gpu-decode auto`, the
-  GPU and CPU workers share that number, so together they use about that many threads.
 - How much faster is `--full-speed`? On a Ryzen 5600X (12 threads), CPU decoding of a 1080p H.264 video took 0.70 s with
   6 threads and 0.51 s with all of them. A 720p HEVC video took the same time either way. The speed numbers in this
   README were measured with all CPU threads, like `--full-speed`.
+
+### `--job-count`
+
+`--job-count` (or `JOB_COUNT`) sets how many CPU threads decoding and hashing use. It is an original flag, but its
+default changed in this fork: half your CPU threads normally, all of them with `--full-speed`.
+
+```sh
+python -m hydrusvideodeduplicator --api-key="YOUR_API_KEY" --job-count 8
+```
+
+- `0` uses all CPU threads, `-1` all but one and `-2` all but two.
+- It works in either mode and doesn't clash with `--full-speed`. `--job-count` only sets the thread count, and
+  `--full-speed` still sets the priority and how many videos are downloaded ahead. For example,
+  `--full-speed --job-count 4` uses 4 threads at normal priority.
+- With `--gpu-decode auto`, the GPU and CPU workers share that number, so together they use about that many threads.
 
 ### `--skip-repeat-pairs`
 

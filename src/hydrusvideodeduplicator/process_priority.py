@@ -10,6 +10,10 @@ from rich import print
 BELOW_NORMAL_PRIORITY_INFO = (
     "Running at below-normal priority with reduced CPU use. Add --full-speed to use all CPU cores."
 )
+# Printed once at startup in full-speed mode, with the thread count.
+FULL_SPEED_INFO = (
+    "Running at full speed on {} CPU threads. Your system will be less responsive while the tool uses more resources!"
+)
 
 # Windows SetPriorityClass value. Below-normal yields to other apps but still runs nearly
 # full speed when the PC is idle. Idle priority is too aggressive and can starve the tool.
@@ -26,6 +30,7 @@ _ON_VALUES = ("1", "true", "yes", "on")
 _log = logging.getLogger(__name__)
 _applied = False
 _info_pending = False
+_full_speed_threads: int | None = None
 
 
 def full_speed_requested(full_speed: bool = False) -> bool:
@@ -85,17 +90,23 @@ def _set_below_normal_priority() -> None:
         os.nice(10)
 
 
-def apply_process_priority(*, full_speed: bool = False, normal_priority: bool = False) -> bool:
+def apply_process_priority(
+    *, full_speed: bool = False, normal_priority: bool = False, threads: int | None = None
+) -> bool:
     """Lower this process to below-normal priority (and low memory priority on Windows) unless in full-speed mode.
 
     Returns True if priority was lowered. Failures are logged at debug and ignored.
     Child threads and subprocesses inherit the process priority.
     """
-    global _applied, _info_pending
+    global _applied, _info_pending, _full_speed_threads
     if _applied:
         return False
     if full_speed_requested(full_speed or normal_priority):
         _applied = True
+        if threads is not None:
+            # threads: the resolved hashing thread count, for the full-speed line (CLI only).
+            _full_speed_threads = max(1, int(threads))
+            _info_pending = True
         return False
     try:
         _set_below_normal_priority()
@@ -109,10 +120,13 @@ def apply_process_priority(*, full_speed: bool = False, normal_priority: bool = 
 
 
 def print_priority_info() -> bool:
-    """Print the below-normal priority line once, if priority was lowered. Returns True if printed."""
+    """Print the below-normal priority line (or the full-speed line) once. Returns True if printed."""
     global _info_pending
     if not _info_pending:
         return False
     _info_pending = False
+    if _full_speed_threads is not None:
+        print(f"[bright_blue]{FULL_SPEED_INFO.format(_full_speed_threads)}")
+        return True
     print(f"[bright_blue]{BELOW_NORMAL_PRIORITY_INFO}")
     return True
